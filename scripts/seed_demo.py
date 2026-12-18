@@ -199,8 +199,9 @@ def main() -> int:
     print(f"Data da demo: {resultado.data_demo.strftime('%d/%m/%Y')} ({resultado.data_demo.isoformat()})")
     print(f"Agendamentos criados: {len(resultado.agendamentos)}")
     for ag in resultado.agendamentos:
+        fim = ag.inicio + timedelta(minutes=ag.duracao_minutos)
         print(
-            f"  - [{ag.codigo}] {ag.inicio.strftime('%H:%M')}–{ag.fim.strftime('%H:%M')} | "
+            f"  - [{ag.codigo}] {ag.inicio.strftime('%H:%M')}–{fim.strftime('%H:%M')} | "
             f"{ag.profissional_id} | {ag.servico_id} | cliente={ag.telefone}"
         )
     print(f"Handoff pendente em destaque: #{resultado.handoff.id} ({resultado.handoff.telefone})")

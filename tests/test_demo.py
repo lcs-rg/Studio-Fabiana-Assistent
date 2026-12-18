@@ -99,6 +99,32 @@ class Etapa5DemoNatalTests(unittest.TestCase):
                 self.assertIn(ag.codigo, resp.text)
             self.assertIn("5585900000104", resp.text)
 
+    def test_seed_demo_cli_imprime_resumo_e_sai_com_zero(self) -> None:
+        # Regressão: o CLI quebrava ao imprimir o resumo (ag.fim inexistente)
+        # depois de já ter criado os agendamentos; os testes da função não viam.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "demo_natal.db"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(RAIZ / "scripts" / "seed_demo.py"),
+                    "--db",
+                    str(db_path),
+                    "--data",
+                    DATA_DEMO_PADRAO.isoformat(),
+                    "--limpar",
+                ],
+                cwd=str(RAIZ),
+                capture_output=True,
+                text=True,
+                check=False,
+                env={**os.environ},
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("Agendamentos criados: 3", proc.stdout)
+            self.assertIn("10:00–11:00", proc.stdout)
+            self.assertIn("Conflito proposital pronto para a Cena 2", proc.stdout)
+
     def test_seed_demo_rejeita_dia_fechado(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "domingo.db"
