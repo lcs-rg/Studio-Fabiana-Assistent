@@ -196,6 +196,13 @@ Regras ligadas ao catálogo:
 Executar uma etapa por prompt, na ordem, rodando os testes ao fim de cada uma
 e relatando o resultado antes de encerrar. Não adiantar etapa futura.
 
+**Registro contínuo por etapa/commit (alternância CLI ↔ mobile):** ao iniciar
+uma etapa, verificar os registros em `docs/etapas/` para saber o estado exato
+do projeto. Ao concluir cada etapa (ou commit relevante), criar/atualizar um
+arquivo `.md` em `docs/etapas/` (ex.: `docs/etapas/etapa-0-canal.md`,
+`docs/etapas/etapa-1-dominio.md`) com o resumo do que mudou, testes rodados,
+pendências e próximo passo, e subir no repositório remoto.
+
 - **Etapa 0 — Canal.** Script mínimo que envia `hello_world` ao destinatário
   verificado usando só variáveis de ambiente (`WHATSAPP_TOKEN`,
   `WHATSAPP_PHONE_NUMBER_ID`, `TEST_RECIPIENT`), `.env.example`, `.gitignore`
