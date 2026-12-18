@@ -1,0 +1,26 @@
+# Segredos e variáveis de ambiente
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Banco local (etapas futuras)
+*.db
+*.sqlite
+*.sqlite3
+
+# Sistema e editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
