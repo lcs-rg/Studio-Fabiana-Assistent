@@ -1,0 +1,109 @@
+# Configuração única do bot de agendamento do salão
+# AVISO: Todos os dados abaixo são [GENÉRICO] ou [HIPÓTESE] para o MVP/demo.
+# Nada aqui representa dados reais do salão — tudo é editável sem tocar em código
+# e será substituído após o levantamento real com a dona.
+
+salao:
+  nome: "Salão (exemplo — dados genéricos)"
+  fuso_horario: "America/Sao_Paulo"
+
+# [HIPÓTESE] Regras operacionais configuráveis
+regras:
+  respiro_minutos: 10              # intervalo mínimo entre clientes da mesma profissional
+  antecedencia_minima_minutos: 120 # 2h de antecedência mínima para marcar
+  janela_maxima_dias: 30           # marcação até 30 dias à frente
+  cancelamento_limite_horas: 3     # cancelamento pela conversa até 3h antes
+  passo_grade_minutos: 15          # granularidade dos horários ofertados (ex.: 09:00, 09:15...)
+
+# [HIPÓTESE] Expediente padrão para demo: seg–sáb 09:00–19:00, domingo fechado
+expediente:
+  seg: { inicio: "09:00", fim: "19:00" }
+  ter: { inicio: "09:00", fim: "19:00" }
+  qua: { inicio: "09:00", fim: "19:00" }
+  qui: { inicio: "09:00", fim: "19:00" }
+  sex: { inicio: "09:00", fim: "19:00" }
+  sab: { inicio: "09:00", fim: "19:00" }
+  dom: null
+
+# [GENÉRICO] Catálogo inicial do MVP (6 serviços)
+# preco: null = bot não informa preço até validação real com a dona
+servicos:
+  - id: corte_feminino
+    nome: "Corte feminino"
+    duracao_minutos: 60
+    preco: null
+    requer_avaliacao: false
+    observacao: "Varia com estilo/comprimento (duração genérica editável)"
+
+  - id: escova
+    nome: "Escova"
+    duracao_minutos: 45
+    preco: null
+    requer_avaliacao: false
+
+  - id: coloracao
+    nome: "Coloração"
+    duracao_minutos: 120
+    preco: null
+    requer_avaliacao: false
+    observacao: "Serviço químico (flag requer_avaliacao configurável)"
+
+  - id: manicure
+    nome: "Manicure"
+    duracao_minutos: 45
+    preco: null
+    requer_avaliacao: false
+
+  - id: pedicure
+    nome: "Pedicure"
+    duracao_minutos: 45
+    preco: null
+    requer_avaliacao: false
+
+  - id: design_sobrancelha
+    nome: "Design de sobrancelha"
+    duracao_minutos: 30
+    preco: null
+    requer_avaliacao: false
+
+# [GENÉRICO] Profissionais de exemplo do MVP (3 placeholders rotulados)
+# [CONFIRMADO] Folga: 2 dias/semana por profissional (domingo + 1 dia da semana); sábado ativo
+# [HIPÓTESE] Almoço de 1h por profissional
+profissionais:
+  - id: prof_a
+    nome: "Profissional A — cabelo (exemplo)"
+    servicos:
+      - corte_feminino
+      - escova
+      - coloracao
+    folgas:
+      - dom
+      - seg
+    almoco:
+      inicio: "12:00"
+      fim: "13:00"
+
+  - id: prof_b
+    nome: "Profissional B — unhas (exemplo)"
+    servicos:
+      - manicure
+      - pedicure
+    folgas:
+      - dom
+      - ter
+    almoco:
+      inicio: "12:30"
+      fim: "13:30"
+
+  - id: prof_c
+    nome: "Profissional C — cabelo e sobrancelha (exemplo)"
+    servicos:
+      - corte_feminino
+      - escova
+      - design_sobrancelha
+    folgas:
+      - dom
+      - qua
+    almoco:
+      inicio: "13:00"
+      fim: "14:00"

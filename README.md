@@ -110,3 +110,27 @@ python scripts/send_hello.py
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+## Etapa 1 — Motor de disponibilidade e configuração (`salao.yaml`)
+
+Toda a operação do salão (expediente, regras, serviços e profissionais) fica em
+[`salao.yaml`](salao.yaml) — hoje com 3 profissionais e 6 serviços `[GENÉRICO]`
+rotulados e editáveis sem tocar em código.
+
+### Como editar `salao.yaml`
+
+- **`regras`**: ajuste `respiro_minutos`, `antecedencia_minima_minutos`,
+  `janela_maxima_dias`, `cancelamento_limite_horas` e `passo_grade_minutos`.
+- **`expediente`**: intervalo `{ inicio, fim }` por dia (`seg`–`dom`), ou `null`
+  para dia fechado.
+- **`servicos`**: `id`, `nome`, `duracao_minutos`, `preco` (`null` oculta preço)
+  e `requer_avaliacao`.
+- **`profissionais`**: `id`, `nome`, lista de `servicos` (IDs válidos), `folgas`
+  e intervalo `almoco` (validado contra o expediente).
+
+### Instalar dependências e rodar todos os testes
+
+```bash
+pip install -r requirements.txt
+python -m unittest discover -s tests -v
+```
