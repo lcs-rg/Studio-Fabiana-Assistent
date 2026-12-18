@@ -29,15 +29,29 @@ a conferência de disponibilidade, sem remover a recepcionista do processo: ela
   validado com a dona antes de produção.
 - **Painel do dia** para dona e recepção, legível no celular.
 
-## Estado atual
+## Estado atual (recorte honesto de MVP)
 
-Recorte de MVP em construção (3 profissionais e 6 serviços de exemplo, dados
-genéricos rotulados, número de teste da Meta) — ainda **não** é produção.
-Produção exige validar catálogo/regras com a dona, decidir o número oficial
-(dedicado novo é a rota recomendada) e aprovar nome de exibição e templates.
+Este repositório entrega o **MVP completo para a Demo de Natal** (Etapas 0 a 5
+de [`docs/SPEC.md`](docs/SPEC.md)), ainda **não** em produção:
+
+- **O que é recorte demonstrável:** 3 profissionais de exemplo, 6 serviços sem
+  preço (`preco: null`), fuso `America/Fortaleza`, simulador local offline,
+  painel web mobile-friendly e adapter WhatsApp Cloud API testado sem rede real.
+- **O que é `[GENÉRICO]` (editável em `salao.yaml`, não é dado real do salão):**
+  nomes e durações dos 6 serviços, nomes e escalas das 3 profissionais de
+  exemplo (`Profissional A/B/C (exemplo)`) e clientes fictícios do seed.
+- **O que é `[HIPÓTESE]` (padrão configurável, a validar com a dona):**
+  expediente seg–sáb 09:00–19:00 (domingo fechado), almoço de 1h por
+  profissional, respiro de 10 min, antecedência mínima de 2h, janela máxima de
+  30 dias, cancelamento automático até 3h antes e agenda serial (sem
+  sobreposição).
+- **O que falta validar com a dona depois do Natal:** ver a lista completa na
+  seção *O que falta para produção* e em [`docs/SPEC.md`](docs/SPEC.md) (seção 8).
 
 ## Documentação
 
+- [`DEMO.md`](DEMO.md) — roteiro da Demo de Natal em 3 cenas com comandos exatos
+  e Plano B (simulador offline / vídeo).
 - [`docs/SPEC.md`](docs/SPEC.md) — spec completa (motivo, regras de negócio,
   arquitetura, etapas de construção e testes). É o documento principal que um
   agente de código precisa ler para trabalhar neste repositório.
@@ -265,5 +279,25 @@ em produção real no salão:
 6. **Reconciliação da agenda:** adotar o painel do dia como fonte única (com a
    recepção lançando/cancelando marcações feitas por telefone ou presencialmente)
    para evitar dupla marcação.
+
+## Etapa 5 — Demo de Natal
+
+Roteiro completo em [`DEMO.md`](DEMO.md) (3 cenas + Plano B offline/vídeo).
+
+### Popular um dia demonstrável com conflito proposital
+
+```bash
+python3 scripts/seed_demo.py --db demo_natal.db --data 2026-12-26 --limpar
+```
+
+### Rodar a demo automática gravando no mesmo banco que o painel lê
+
+```bash
+python3 scripts/simulador.py --demo --db demo_natal.db --data 2026-12-26 --limpar
+PANEL_TOKEN=demo_natal_seguro python3 scripts/rodar_painel.py --db demo_natal.db
+```
+
+Abra: `http://127.0.0.1:8000/painel?token=demo_natal_seguro&data=2026-12-26`
+
 
 

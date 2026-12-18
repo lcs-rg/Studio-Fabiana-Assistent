@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 RAIZ_PROJETO = Path(__file__).resolve().parent.parent
@@ -26,6 +26,15 @@ if str(RAIZ_PROJETO) not in sys.path:
 from salao_bot.config import carregar_config_salao
 from salao_bot.conversa import MotorConversa, RespostaBot, agora_no_fuso_salao
 from salao_bot.repositorio import RepositorioSQLite
+
+DATA_DEMO_PADRAO = date(2026, 12, 26)
+
+
+def _remover_arquivos_sqlite(caminho_db: Path) -> None:
+    for sufixo in ("", "-wal", "-shm"):
+        alvo = Path(f"{caminho_db}{sufixo}")
+        if alvo.exists():
+            alvo.unlink()
 
 
 def _imprimir_resposta(resposta: RespostaBot) -> None:
@@ -45,45 +54,60 @@ def _imprimir_resposta(resposta: RespostaBot) -> None:
         print("-" * 68)
 
 
-def executar_demo_simulada(caminho_config: Path) -> None:
-    """Executa uma conversa simulada completa (caminho feliz + conflito resolvido)."""
+def executar_demo_simulada(
+    caminho_config: Path,
+    caminho_db: str | Path = ":memory:",
+    *,
+    data_demo: date = DATA_DEMO_PADRAO,
+    limpar_banco: bool = False,
+) -> None:
+    """Executa uma conversa simulada completa (caminho feliz + conflito resolvido).
+
+    Respeita `caminho_db` para que o painel do dia exiba os agendamentos gerados.
+    """
     config = carregar_config_salao(caminho_config)
-    repo = RepositorioSQLite(":memory:")
+    caminho_str = str(caminho_db)
+    if limpar_banco and caminho_str != ":memory:":
+        _remover_arquivos_sqlite(Path(caminho_str))
+
+    repo = RepositorioSQLite(caminho_db)
     motor = MotorConversa(config=config, repositorio=repo)
 
-    # Data fixa de referência: sexta 18/12/2026 às 08:00 (fuso do salão)
-    # Sábado 19/12/2026: todas as 3 profissionais trabalham (sábado é dia forte)
-    agora_ref = datetime(2026, 12, 18, 8, 0)
+    # Relógio simulado no dia anterior às 08:00 (fuso do salão) para respeitar
+    # antecedência mínima e janela máxima na data demonstrável (padrão: sáb 26/12/2026).
+    agora_ref = datetime.combine(data_demo - timedelta(days=1), time(8, 0))
+    data_br = data_demo.strftime("%d/%m")
 
     print("=== CONVERSA SIMULADA COMPLETA (OFFLINE / SEM META / SEM LLM) ===")
     print(f"Salão: {config.salao.nome} | Fuso: {config.salao.fuso_horario}")
-    print(f"Relógio simulado: {agora_ref.strftime('%d/%m/%Y %H:%M')}\n")
+    print(f"Banco SQLite: {caminho_str}")
+    print(f"Data da demo: {data_demo.strftime('%d/%m/%Y')} | Relógio simulado: {agora_ref.strftime('%d/%m/%Y %H:%M')}\n")
 
-    # Cena 1: Cliente 1 agenda Corte feminino com Profissional A no sábado 19/12 às 10:00
-    print("--- CENA 1: Cliente 1 faz agendamento direto (sáb 19/12 às 10:00) ---")
+    # Cena 1: Cliente 1 agenda Corte feminino com Profissional A na data da demo às 10:00
+    print(f"--- CENA 1: Cliente 1 faz agendamento direto ({data_br} às 10:00) ---")
     cena_1 = [
-        ("5511900000001", "oi"),
-        ("5511900000001", "1"),            # Corte feminino (60 min)
-        ("5511900000001", "1"),            # Profissional A — cabelo (exemplo)
-        ("5511900000001", "19/12 10:00"),  # Sábado 19/12 às 10:00
-        ("5511900000001", "1"),            # Confirmar
+        ("5585900000001", "oi"),
+        ("5585900000001", "1"),                  # Corte feminino (60 min)
+        ("5585900000001", "1"),                  # Profissional A — cabelo (exemplo)
+        ("5585900000001", f"{data_br} 10:00"),   # Data da demo às 10:00
+        ("5585900000001", "1"),                  # Confirmar
     ]
     for tel, msg in cena_1:
         print(f"\n[CLIENTE {tel}] {msg}")
         resp = motor.processar_mensagem(tel, msg, agora=agora_ref)
         _imprimir_resposta(resp)
 
-    # Cena 2: Cliente 2 tenta o mesmo horário (19/12 às 10:00 com Profissional A)
+    # Cena 2: Cliente 2 tenta o mesmo horário (10:00 com Profissional A)
     # -> Conflito! Prioriza HORÁRIO -> bot oferece Profissional C livre às 10:00 -> confirma
-    print("\n--- CENA 2: Cliente 2 pede horário ocupado e prioriza HORÁRIO ---")
+    print(f"\n--- CENA 2: Cliente 2 pede horário ocupado ({data_br} às 10:00) e prioriza HORÁRIO ---")
     cena_2 = [
-        ("5511900000002", "oi"),
-        ("5511900000002", "1"),            # Corte feminino
-        ("5511900000002", "1"),            # Profissional A (ocupada às 10:00)
-        ("5511900000002", "19/12 10:00"),  # Dispara conflito horário-ou-profissional
-        ("5511900000002", "1"),            # Prioriza HORÁRIO
-        ("5511900000002", "1"),            # Escolhe Profissional C às 10:00
-        ("5511900000002", "1"),            # Confirmar
+        ("5585900000002", "oi"),
+        ("5585900000002", "1"),                  # Corte feminino
+        ("5585900000002", "1"),                  # Profissional A (ocupada às 10:00)
+        ("5585900000002", f"{data_br} 10:00"),   # Dispara conflito horário-ou-profissional
+        ("5585900000002", "1"),                  # Prioriza HORÁRIO
+        ("5585900000002", "1"),                  # Escolhe Profissional C às 10:00
+        ("5585900000002", "1"),                  # Confirmar
     ]
     for tel, msg in cena_2:
         print(f"\n[CLIENTE {tel}] {msg}")
@@ -91,9 +115,18 @@ def executar_demo_simulada(caminho_config: Path) -> None:
         _imprimir_resposta(resp)
 
     print("\n=== RESUMO FINAL NO SQLITE ===")
+    print(f"Banco SQLite:             {caminho_str}")
     print(f"Agendamentos confirmados: {len(repo.listar_agendamentos(apenas_confirmados=True))}")
     print(f"Notificações à recepção:  {len(repo.listar_notificacoes())}")
     print(f"Handoffs pendentes:       {len(repo.listar_handoffs(apenas_pendentes=True))}")
+    if caminho_str != ":memory:":
+        print(
+            f"\nPara ver no painel: PANEL_TOKEN=seu_token_local python scripts/rodar_painel.py "
+            f"--db {caminho_str}"
+        )
+        print(
+            f"URL: http://127.0.0.1:8000/painel?token=<PANEL_TOKEN>&data={data_demo.isoformat()}"
+        )
     repo.fechar()
 
 
@@ -171,18 +204,33 @@ def main() -> int:
     )
     parser.add_argument(
         "--telefone",
-        default="5511999990001",
+        default="5585900000001",
         help="Telefone fictício do cliente simulado.",
     )
     parser.add_argument(
         "--demo",
         action="store_true",
-        help="Executa uma conversa simulada completa (caminho feliz + conflito) e sai.",
+        help="Executa uma conversa simulada completa (caminho feliz + conflito) no banco --db e sai.",
+    )
+    parser.add_argument(
+        "--data",
+        default=DATA_DEMO_PADRAO.isoformat(),
+        help=f"Data usada no modo --demo no formato YYYY-MM-DD (padrão: {DATA_DEMO_PADRAO.isoformat()}).",
+    )
+    parser.add_argument(
+        "--limpar",
+        action="store_true",
+        help="Limpa o arquivo SQLite em --db antes de rodar o modo --demo.",
     )
     args = parser.parse_args()
 
     if args.demo:
-        executar_demo_simulada(args.config)
+        executar_demo_simulada(
+            args.config,
+            args.db,
+            data_demo=date.fromisoformat(args.data),
+            limpar_banco=args.limpar,
+        )
     else:
         executar_interativo(args.config, args.db, args.telefone)
     return 0
