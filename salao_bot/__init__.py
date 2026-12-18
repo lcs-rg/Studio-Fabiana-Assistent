@@ -30,6 +30,7 @@ from salao_bot.notificacao import (
     NotificadorRecepcao,
 )
 from salao_bot.painel import criar_app_painel
+from salao_bot.servidor import criar_app_servidor
 from salao_bot.repositorio import (
     AgendamentoRegistro,
     ConflitoReservaError,
@@ -95,6 +96,7 @@ __all__ = [
     "calcular_assinatura_meta",
     "carregar_config_salao",
     "criar_app_painel",
+    "criar_app_servidor",
     "criar_app_whatsapp",
     "extrair_mensagens_webhook",
     "horario_esta_livre",
