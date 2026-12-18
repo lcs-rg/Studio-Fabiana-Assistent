@@ -178,4 +178,92 @@ PANEL_TOKEN=seu_token_seguro python scripts/rodar_painel.py --db simulador_local
 
 Depois abra no navegador: `http://127.0.0.1:8000/painel?token=seu_token_seguro`
 
+## Etapa 4 — Adapter WhatsApp Cloud API
+
+O adapter em `salao_bot/whatsapp.py` conecta a WhatsApp Cloud API oficial da Meta
+ao mesmo `MotorConversa` determinístico (sem LLM decidindo disponibilidade) e ao
+mesmo SQLite com trava de reserva e deduplicação por `message_id`. O simulador
+local (`scripts/simulador.py`) continua funcionando 100% offline.
+
+### O que o adapter implementa
+
+- **`GET /webhook`**: handshake de verificação da Meta (`hub.mode=subscribe` +
+  `WHATSAPP_VERIFY_TOKEN`), devolvendo `hub.challenge` (HTTP 200) ou rejeitando
+  com HTTP 403.
+- **`POST /webhook`**: valida obrigatoriamente `X-Hub-Signature-256` com
+  `WHATSAPP_APP_SECRET` (`hmac.compare_digest`), rejeitando ausente/inválida com
+  HTTP 401; ignora eventos de `statuses`; deduplica por `message_id` (`wamid`).
+- **Mensagens interativas**:
+  - 1 a 3 opções → **botões interativos** (`type: "button"`); na pergunta de
+    conflito horário-ou-profissional, envia exatamente **2 botões**
+    (`Priorizar horário` e `Mesma profissional`).
+  - 4+ opções → **lista interativa** (`type: "list"`, até 10 linhas, dentro dos
+    limites de caracteres da Meta).
+  - Respostas de texto, `button_reply` e `list_reply` são mapeadas para o
+    `MotorConversa`.
+- **Notificação à recepcionista via WhatsApp**: `NotificadorWhatsApp` (atrás da
+  interface `NotificadorRecepcao`) envia o aviso para o número definido em
+  `RECEPTIONIST_WHATSAPP` (quando configurado), sem alterar a máquina de estados.
+
+### Variáveis de ambiente necessárias
+
+Veja `.env.example` (apenas nomes de variáveis, sem valores reais). Defina no
+ambiente ou em `.env` local (fora do Git):
+
+- `WHATSAPP_TOKEN` — token da WhatsApp Cloud API (nunca colar em código/log).
+- `WHATSAPP_PHONE_NUMBER_ID` — ID do número de teste (ou dedicado em produção).
+- `WHATSAPP_API_VERSION` — opcional, padrão `v22.0`.
+- `WHATSAPP_VERIFY_TOKEN` — token escolhido para verificação `GET /webhook`.
+- `WHATSAPP_APP_SECRET` — segredo do aplicativo Meta para validar `X-Hub-Signature-256`.
+- `RECEPTIONIST_WHATSAPP` — opcional; número da recepção (no desenvolvimento,
+  apenas destinatário verificado do próprio Lucas — nunca cadastrar mãe/equipe
+  antes da entrega surpresa).
+- `PANEL_TOKEN` — necessário apenas se quiser servir também `/painel` na mesma porta.
+
+### Como operar localmente / com túnel HTTPS
+
+Subir apenas o webhook:
+
+```bash
+python scripts/rodar_webhook.py --db simulador_local.db --host 127.0.0.1 --port 8000
+```
+
+Subir webhook + painel do dia na mesma porta (útil com túnel HTTPS único):
+
+```bash
+python scripts/rodar_webhook.py --db simulador_local.db --host 127.0.0.1 --port 8000 --com-painel
+```
+
+No painel **Meta for Developers → WhatsApp → Configuration**, configure:
+1. **Callback URL**: `https://<seu-dominio-ou-tunel>/webhook`
+2. **Verify token**: mesmo valor de `WHATSAPP_VERIFY_TOKEN`
+3. Assine o campo **`messages`** nos eventos do webhook.
+
+### O que falta para produção (pendências manuais)
+
+Este repositório ainda está em recorte de MVP (3 profissionais e 6 serviços
+`[GENÉRICO]`, regras `[HIPÓTESE]`, número de teste da Meta). Antes de colocar
+em produção real no salão:
+
+1. **Validar operação real com a dona (depois do Natal):** catálogo real de
+   serviços, durações por estilo, preços (se decidir exibir, usando "a partir de"),
+   profissionais reais, folgas, almoço, expediente, antecedência/janela, prazo de
+   cancelamento e serviços que exigem avaliação prévia (`requer_avaliacao`).
+2. **Decidir a rota do número oficial:** recomendada = **número dedicado novo só
+   do bot** (mantém o WhatsApp pessoal/Business da dona intacto). **Nunca**
+   registrar número pessoal na Cloud API.
+3. **Conta Meta definitiva:** trocar token temporário por token permanente de
+   **System User**, aprovar **nome de exibição** e configurar pagamento se
+   ultrapassar a franquia gratuita.
+4. **Template *utility* para notificação à recepcionista:** fora da janela de
+   atendimento de 24h da recepcionista, a Meta exige template *utility* aprovado
+   para entregar o aviso via WhatsApp (enquanto a janela estiver fechada, o aviso
+   continua salvo no SQLite e visível no painel).
+5. **Infraestrutura de produção:** hospedar o servidor FastAPI atrás de HTTPS
+   estável, com backup periódico do SQLite, monitoramento de `/health` e
+   rotação/gestão segura das variáveis de ambiente.
+6. **Reconciliação da agenda:** adotar o painel do dia como fonte única (com a
+   recepção lançando/cancelando marcações feitas por telefone ou presencialmente)
+   para evitar dupla marcação.
+
 
