@@ -38,9 +38,14 @@ Produção exige validar catálogo/regras com a dona, decidir o número oficial
 
 ## Documentação
 
-A spec completa — motivo, regras de negócio, arquitetura, etapas de construção
-e testes — está em [`docs/SPEC.md`](docs/SPEC.md). É o único documento que um
-agente de código precisa ler para trabalhar neste repositório.
+- [`docs/SPEC.md`](docs/SPEC.md) — spec completa (motivo, regras de negócio,
+  arquitetura, etapas de construção e testes). É o documento principal que um
+  agente de código precisa ler para trabalhar neste repositório.
+- [`docs/referencias-meta-whatsapp.md`](docs/referencias-meta-whatsapp.md) —
+  resumo técnico do guia oficial *Get Started* da WhatsApp Cloud API e do
+  repositório de exemplo *Jasper's Market* da Meta, mapeados para a nossa stack.
+- [`docs/etapas/`](docs/etapas/) — histórico por etapa/commit para facilitar a
+  continuidade entre CLI e mobile.
 
 ## Etapa 0 — Teste de viabilidade do canal (WhatsApp Cloud API)
 
