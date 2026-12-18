@@ -5,7 +5,7 @@
 
 salao:
   nome: "Salão (exemplo — dados genéricos)"
-  fuso_horario: "America/Sao_Paulo"
+  fuso_horario: "America/Fortaleza"
 
 # [HIPÓTESE] Regras operacionais configuráveis
 regras:

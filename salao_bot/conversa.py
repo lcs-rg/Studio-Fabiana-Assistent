@@ -31,8 +31,10 @@ from salao_bot.disponibilidade import (
     horario_esta_livre,
     listar_horarios_livres,
 )
+from salao_bot.notificacao import NotificadorLogPainel, NotificadorRecepcao
 from salao_bot.repositorio import (
     AgendamentoRegistro,
+    ConflitoReservaError,
     HandoffRegistro,
     NotificacaoRegistro,
     RepositorioSQLite,
@@ -74,6 +76,7 @@ class RespostaBot(BaseModel):
     notificacoes: list[NotificacaoRegistro] = Field(default_factory=list)
     handoff: HandoffRegistro | None = None
     sessao_expirada: bool = False
+    duplicada: bool = False
 
 
 def agora_no_fuso_salao(config: ConfigSalao) -> datetime:
@@ -220,10 +223,12 @@ class MotorConversa:
         repositorio: RepositorioSQLite,
         *,
         expiracao_sessao_minutos: int = 30,
+        notificador: NotificadorRecepcao | None = None,
     ) -> None:
         self.config = config
         self.repo = repositorio
         self.expiracao_sessao_minutos = expiracao_sessao_minutos
+        self.notificador: NotificadorRecepcao = notificador or NotificadorLogPainel()
 
     def processar_mensagem(
         self,
@@ -231,8 +236,49 @@ class MotorConversa:
         texto: str,
         *,
         agora: datetime | None = None,
+        message_id: str | None = None,
     ) -> RespostaBot:
         ref_agora = _normalizar_naive(agora or agora_no_fuso_salao(self.config))
+
+        if message_id is not None:
+            ja_processada = self.repo.obter_mensagem_processada(message_id)
+            if ja_processada is not None:
+                return RespostaBot(
+                    texto=ja_processada["texto"],
+                    opcoes=[OpcaoResposta.model_validate(op) for op in ja_processada.get("opcoes", [])],
+                    estado=ja_processada["estado"],
+                    notificacoes=[],
+                    handoff=None,
+                    sessao_expirada=False,
+                    duplicada=True,
+                )
+
+        resposta = self._processar_turno(telefone=telefone, texto=texto, ref_agora=ref_agora)
+
+        if message_id is not None:
+            self.repo.registrar_mensagem_processada(
+                message_id=message_id,
+                telefone=telefone,
+                resposta_payload={
+                    "texto": resposta.texto,
+                    "opcoes": [op.model_dump() for op in resposta.opcoes],
+                    "estado": resposta.estado,
+                },
+                agora=ref_agora,
+            )
+
+        for notif in resposta.notificacoes:
+            self.notificador.notificar(notif)
+
+        return resposta
+
+    def _processar_turno(
+        self,
+        *,
+        telefone: str,
+        texto: str,
+        ref_agora: datetime,
+    ) -> RespostaBot:
         sessao, expirou = self.repo.carregar_sessao(
             telefone=telefone,
             agora=ref_agora,
@@ -1227,18 +1273,32 @@ class MotorConversa:
                 opcoes_atuais=opcoes,
             )
 
-        # Revalida o slot antes de gravar (determinístico; em remarcação não perde o original)
-        agendamentos = self.repo.listar_agendamentos_existentes(
-            excluir_codigo=remarcando_codigo
-        )
-        if not horario_esta_livre(
-            config=self.config,
-            servico_id=servico.id,
-            profissional_id=prof.id,
-            inicio=inicio,
-            agendamentos=agendamentos,
-            agora=agora,
-        ):
+        def montar_msg(codigo: str) -> str:
+            prefixo = (
+                f"[REMARCAÇÃO] Código {codigo} (substitui {remarcando_codigo})"
+                if remarcando_codigo
+                else f"[NOVO AGENDAMENTO] Código {codigo}"
+            )
+            return (
+                f"{prefixo} | Cliente: {sessao.telefone} | "
+                f"{servico.nome} ({servico.duracao_minutos} min) | "
+                f"{prof.nome} | {_formatar_data_hora(inicio)}"
+            )
+
+        # Reserva transacional com trava: revalida slot dentro de BEGIN IMMEDIATE antes de gravar
+        try:
+            agendamento, notificacao = self.repo.reservar_com_trava(
+                config=self.config,
+                telefone=sessao.telefone,
+                servico_id=servico.id,
+                profissional_id=prof.id,
+                inicio=inicio,
+                duracao_minutos=servico.duracao_minutos,
+                agora=agora,
+                montar_mensagem_notificacao=montar_msg,
+                codigo_antigo=remarcando_codigo,
+            )
+        except ConflitoReservaError:
             sessao.estado = "conflito_prioridade"
             sessao.dados["data_alvo"] = inicio.date().isoformat()
             sessao.dados["horario_desejado"] = inicio.strftime("%H:%M")
@@ -1255,41 +1315,11 @@ class MotorConversa:
                 opcoes=opcoes,
             )
 
-        def montar_msg(codigo: str) -> str:
-            prefixo = (
-                f"[REMARCAÇÃO] Código {codigo} (substitui {remarcando_codigo})"
-                if remarcando_codigo
-                else f"[NOVO AGENDAMENTO] Código {codigo}"
-            )
-            return (
-                f"{prefixo} | Cliente: {sessao.telefone} | "
-                f"{servico.nome} ({servico.duracao_minutos} min) | "
-                f"{prof.nome} | {_formatar_data_hora(inicio)}"
-            )
-
-        if remarcando_codigo:
-            agendamento, notificacao = self.repo.remarcar_agendamento(
-                codigo_antigo=remarcando_codigo,
-                telefone=sessao.telefone,
-                servico_id=servico.id,
-                profissional_id=prof.id,
-                novo_inicio=inicio,
-                duracao_minutos=servico.duracao_minutos,
-                agora=agora,
-                montar_mensagem_notificacao=montar_msg,
-            )
-            titulo = f"Remarcação confirmada! (Substituiu o código {remarcando_codigo})"
-        else:
-            agendamento, notificacao = self.repo.criar_agendamento_com_notificacao(
-                telefone=sessao.telefone,
-                servico_id=servico.id,
-                profissional_id=prof.id,
-                inicio=inicio,
-                duracao_minutos=servico.duracao_minutos,
-                agora=agora,
-                montar_mensagem_notificacao=montar_msg,
-            )
-            titulo = "Agendamento confirmado!"
+        titulo = (
+            f"Remarcação confirmada! (Substituiu o código {remarcando_codigo})"
+            if remarcando_codigo
+            else "Agendamento confirmado!"
+        )
 
         sessao.estado = "inicio"
         sessao.dados = {}

@@ -1,19 +1,31 @@
-"""Persistência SQLite da Etapa 2 (sessões, agendamentos, notificações e handoffs)."""
+"""Persistência SQLite das Etapas 2 e 3.
+
+Inclui sessões, agendamentos com trava transacional (`BEGIN IMMEDIATE`),
+idempotência por `message_id`, notificações à recepção e handoffs.
+"""
 
 from __future__ import annotations
 
 import json
 import secrets
 import sqlite3
-from datetime import datetime, timedelta
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from salao_bot.disponibilidade import AgendamentoExistente
+from salao_bot.config import ConfigSalao
+from salao_bot.disponibilidade import AgendamentoExistente, horario_esta_livre
 
 _ALFABETO_CODIGO = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+class ConflitoReservaError(Exception):
+    """Levantada quando o slot deixa de estar livre dentro da trava transacional."""
 
 
 def gerar_codigo_curto(tamanho: int = 6) -> str:
@@ -47,6 +59,7 @@ class AgendamentoRegistro(BaseModel):
     status: Literal["confirmado", "cancelado"]
     criado_em: datetime
     cancelado_em: datetime | None = None
+    cancelado_por: str | None = None
 
     def para_existente(self) -> AgendamentoExistente:
         return AgendamentoExistente(
@@ -88,29 +101,55 @@ def _normalizar_naive(dt: datetime) -> datetime:
 
 
 class RepositorioSQLite:
-    """Camada de persistência SQLite para a máquina de estados e agendamentos."""
+    """Camada de persistência SQLite com suporte a trava transacional e idempotência."""
 
     def __init__(self, caminho_banco: str | Path = ":memory:") -> None:
         self.caminho_banco = str(caminho_banco)
-        self._conn = sqlite3.connect(self.caminho_banco)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            self.caminho_banco,
+            timeout=30.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON;")
+        self._conn.execute("PRAGMA busy_timeout = 5000;")
+        if self.caminho_banco != ":memory:":
+            self._conn.execute("PRAGMA journal_mode = WAL;")
         self._criar_tabelas()
 
     def fechar(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
+
+    @contextmanager
+    def _transacao_imediata(self) -> Iterator[None]:
+        """Abre transação `BEGIN IMMEDIATE`, serializando escritas entre conexões/threads."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                yield
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+            else:
+                self._conn.execute("COMMIT;")
 
     def _criar_tabelas(self) -> None:
-        with self._conn:
-            self._conn.executescript(
+        with self._transacao_imediata():
+            self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sessoes (
                     telefone TEXT PRIMARY KEY,
                     estado TEXT NOT NULL,
                     dados_json TEXT NOT NULL,
                     atualizado_em TEXT NOT NULL
-                );
-
+                )
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS agendamentos (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     codigo TEXT UNIQUE NOT NULL,
@@ -121,15 +160,33 @@ class RepositorioSQLite:
                     duracao_minutos INTEGER NOT NULL,
                     status TEXT NOT NULL,
                     criado_em TEXT NOT NULL,
-                    cancelado_em TEXT
-                );
+                    cancelado_em TEXT,
+                    cancelado_por TEXT
+                )
+                """
+            )
+            # Migração compatível com bancos criados na Etapa 2 sem `cancelado_por`
+            colunas = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(agendamentos)").fetchall()
+            }
+            if "cancelado_por" not in colunas:
+                self._conn.execute("ALTER TABLE agendamentos ADD COLUMN cancelado_por TEXT")
 
+            self._conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_agendamentos_prof_status
-                    ON agendamentos (profissional_id, status);
-
+                    ON agendamentos (profissional_id, status)
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_agendamentos_telefone
-                    ON agendamentos (telefone, status);
-
+                    ON agendamentos (telefone, status)
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS notificacoes_recepcao (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     agendamento_id INTEGER UNIQUE NOT NULL,
@@ -138,8 +195,11 @@ class RepositorioSQLite:
                     mensagem TEXT NOT NULL,
                     criado_em TEXT NOT NULL,
                     FOREIGN KEY (agendamento_id) REFERENCES agendamentos (id)
-                );
-
+                )
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS handoffs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     telefone TEXT NOT NULL,
@@ -147,7 +207,17 @@ class RepositorioSQLite:
                     contexto_json TEXT NOT NULL,
                     status TEXT NOT NULL,
                     criado_em TEXT NOT NULL
-                );
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS mensagens_processadas (
+                    message_id TEXT PRIMARY KEY,
+                    telefone TEXT NOT NULL,
+                    resposta_json TEXT NOT NULL,
+                    processado_em TEXT NOT NULL
+                )
                 """
             )
 
@@ -162,6 +232,45 @@ class RepositorioSQLite:
                 return codigo
         raise RuntimeError("Não foi possível gerar código único de agendamento.")
 
+    # --- Idempotência por message_id ---
+
+    def obter_mensagem_processada(self, message_id: str) -> dict[str, Any] | None:
+        """Retorna payload da resposta anterior se `message_id` já tiver sido processado."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT resposta_json FROM mensagens_processadas WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["resposta_json"])
+
+    def registrar_mensagem_processada(
+        self,
+        *,
+        message_id: str,
+        telefone: str,
+        resposta_payload: dict[str, Any],
+        agora: datetime,
+    ) -> bool:
+        """Registra `message_id` de forma idempotente; retorna False se já existia."""
+        ref_agora = _normalizar_naive(agora)
+        with self._transacao_imediata():
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO mensagens_processadas (
+                    message_id, telefone, resposta_json, processado_em
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (
+                    message_id,
+                    telefone,
+                    json.dumps(resposta_payload, ensure_ascii=False),
+                    ref_agora.isoformat(),
+                ),
+            )
+            return cur.rowcount == 1
+
     # --- Sessões ---
 
     def carregar_sessao(
@@ -172,10 +281,11 @@ class RepositorioSQLite:
     ) -> tuple[SessaoConversa, bool]:
         """Carrega sessão do telefone; se expirada, reinicia limpa e retorna `expirou=True`."""
         ref_agora = _normalizar_naive(agora)
-        row = self._conn.execute(
-            "SELECT telefone, estado, dados_json, atualizado_em FROM sessoes WHERE telefone = ?",
-            (telefone,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT telefone, estado, dados_json, atualizado_em FROM sessoes WHERE telefone = ?",
+                (telefone,),
+            ).fetchone()
 
         if row is None:
             return SessaoConversa(
@@ -210,7 +320,7 @@ class RepositorioSQLite:
     def salvar_sessao(self, sessao: SessaoConversa, agora: datetime) -> None:
         ref_agora = _normalizar_naive(agora)
         sessao.atualizado_em = ref_agora
-        with self._conn:
+        with self._transacao_imediata():
             self._conn.execute(
                 """
                 INSERT INTO sessoes (telefone, estado, dados_json, atualizado_em)
@@ -258,6 +368,7 @@ class RepositorioSQLite:
                 if row["cancelado_em"] is not None
                 else None
             ),
+            cancelado_por=row["cancelado_por"],
         )
 
     def listar_agendamentos(
@@ -275,10 +386,30 @@ class RepositorioSQLite:
             params.append(excluir_codigo)
 
         where = f"WHERE {' AND '.join(clausulas)}" if clausulas else ""
-        rows = self._conn.execute(
-            f"SELECT * FROM agendamentos {where} ORDER BY inicio ASC, id ASC",
-            params,
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM agendamentos {where} ORDER BY inicio ASC, id ASC",
+                params,
+            ).fetchall()
+        return [self._row_para_agendamento(r) for r in rows]
+
+    def listar_agendamentos_do_dia(
+        self,
+        data_alvo: date,
+        *,
+        apenas_confirmados: bool = False,
+    ) -> list[AgendamentoRegistro]:
+        """Lista agendamentos de uma data específica para o painel do dia."""
+        prefixo = data_alvo.isoformat()
+        clausulas = ["inicio LIKE ?"]
+        params: list[Any] = [f"{prefixo}%"]
+        if apenas_confirmados:
+            clausulas.append("status = 'confirmado'")
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM agendamentos WHERE {' AND '.join(clausulas)} ORDER BY inicio ASC, id ASC",
+                params,
+            ).fetchall()
         return [self._row_para_agendamento(r) for r in rows]
 
     def listar_agendamentos_existentes(
@@ -308,44 +439,102 @@ class RepositorioSQLite:
             clausulas.append("inicio >= ?")
             params.append(_normalizar_naive(a_partir_de).isoformat())
 
-        rows = self._conn.execute(
-            f"SELECT * FROM agendamentos WHERE {' AND '.join(clausulas)} ORDER BY inicio ASC",
-            params,
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM agendamentos WHERE {' AND '.join(clausulas)} ORDER BY inicio ASC",
+                params,
+            ).fetchall()
         return [self._row_para_agendamento(r) for r in rows]
 
     def obter_agendamento_por_codigo(self, codigo: str) -> AgendamentoRegistro | None:
-        row = self._conn.execute(
-            "SELECT * FROM agendamentos WHERE UPPER(codigo) = UPPER(?)",
-            (codigo.strip(),),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM agendamentos WHERE UPPER(codigo) = UPPER(?)",
+                (codigo.strip(),),
+            ).fetchone()
         return self._row_para_agendamento(row) if row is not None else None
 
-    def criar_agendamento_com_notificacao(
+    def reservar_com_trava(
         self,
         *,
+        config: ConfigSalao,
         telefone: str,
         servico_id: str,
         profissional_id: str,
         inicio: datetime,
         duracao_minutos: int,
         agora: datetime,
-        montar_mensagem_notificacao: Any,
-        tipo_notificacao: Literal["novo_agendamento", "remarcacao"] = "novo_agendamento",
+        montar_mensagem_notificacao: Callable[[str], str],
+        codigo_antigo: str | None = None,
     ) -> tuple[AgendamentoRegistro, NotificacaoRegistro]:
-        """Cria agendamento confirmado e exatamente uma notificação para a recepcionista."""
+        """Reserva transacional com trava `BEGIN IMMEDIATE`.
+
+        Revalida o slot (profissional, início, duração, respiro, expediente,
+        almoço e agendamentos confirmados atuais) dentro da trava de escrita
+        antes de gravar. Se outro atendimento ocupou o slot simultaneamente,
+        levanta `ConflitoReservaError` sem gravar nada e sem perder `codigo_antigo`.
+        """
         ref_agora = _normalizar_naive(agora)
         inicio_naive = _normalizar_naive(inicio)
-        codigo = self._gerar_codigo_unico()
-        mensagem = montar_mensagem_notificacao(codigo)
+        tipo_notificacao: Literal["novo_agendamento", "remarcacao"] = (
+            "remarcacao" if codigo_antigo else "novo_agendamento"
+        )
 
-        with self._conn:
+        with self._transacao_imediata():
+            antigo_id: int | None = None
+            if codigo_antigo is not None:
+                row_antigo = self._conn.execute(
+                    "SELECT id, status FROM agendamentos WHERE UPPER(codigo) = UPPER(?)",
+                    (codigo_antigo.strip(),),
+                ).fetchone()
+                if row_antigo is None or row_antigo["status"] != "confirmado":
+                    raise ValueError(f"Agendamento original '{codigo_antigo}' não está mais ativo.")
+                antigo_id = int(row_antigo["id"])
+
+            # Lê estado mais recente dentro da trava de escrita
+            clausulas = ["status = 'confirmado'", "profissional_id = ?"]
+            params: list[Any] = [profissional_id]
+            if codigo_antigo is not None:
+                clausulas.append("UPPER(codigo) != UPPER(?)")
+                params.append(codigo_antigo.strip())
+
+            rows_atuais = self._conn.execute(
+                f"SELECT * FROM agendamentos WHERE {' AND '.join(clausulas)}",
+                params,
+            ).fetchall()
+            existentes = [self._row_para_agendamento(r).para_existente() for r in rows_atuais]
+
+            if not horario_esta_livre(
+                config=config,
+                servico_id=servico_id,
+                profissional_id=profissional_id,
+                inicio=inicio_naive,
+                agendamentos=existentes,
+                agora=ref_agora,
+            ):
+                raise ConflitoReservaError(
+                    f"Slot indisponível para {profissional_id} em {inicio_naive.isoformat()}."
+                )
+
+            if antigo_id is not None:
+                self._conn.execute(
+                    """
+                    UPDATE agendamentos
+                    SET status = 'cancelado', cancelado_em = ?, cancelado_por = 'remarcacao'
+                    WHERE id = ? AND status = 'confirmado'
+                    """,
+                    (ref_agora.isoformat(), antigo_id),
+                )
+
+            codigo = self._gerar_codigo_unico()
+            mensagem = montar_mensagem_notificacao(codigo)
+
             cur_ag = self._conn.execute(
                 """
                 INSERT INTO agendamentos (
                     codigo, telefone, servico_id, profissional_id,
-                    inicio, duracao_minutos, status, criado_em, cancelado_em
-                ) VALUES (?, ?, ?, ?, ?, ?, 'confirmado', ?, NULL)
+                    inicio, duracao_minutos, status, criado_em, cancelado_em, cancelado_por
+                ) VALUES (?, ?, ?, ?, ?, ?, 'confirmado', ?, NULL, NULL)
                 """,
                 (
                     codigo,
@@ -386,6 +575,84 @@ class RepositorioSQLite:
             status="confirmado",
             criado_em=ref_agora,
             cancelado_em=None,
+            cancelado_por=None,
+        )
+        notificacao = NotificacaoRegistro(
+            id=not_id,
+            agendamento_id=ag_id,
+            codigo=codigo,
+            tipo=tipo_notificacao,
+            mensagem=mensagem,
+            criado_em=ref_agora,
+        )
+        return agendamento, notificacao
+
+    def criar_agendamento_com_notificacao(
+        self,
+        *,
+        telefone: str,
+        servico_id: str,
+        profissional_id: str,
+        inicio: datetime,
+        duracao_minutos: int,
+        agora: datetime,
+        montar_mensagem_notificacao: Callable[[str], str],
+        tipo_notificacao: Literal["novo_agendamento", "remarcacao"] = "novo_agendamento",
+    ) -> tuple[AgendamentoRegistro, NotificacaoRegistro]:
+        """Cria agendamento confirmado e exatamente uma notificação para a recepcionista."""
+        ref_agora = _normalizar_naive(agora)
+        inicio_naive = _normalizar_naive(inicio)
+
+        with self._transacao_imediata():
+            codigo = self._gerar_codigo_unico()
+            mensagem = montar_mensagem_notificacao(codigo)
+            cur_ag = self._conn.execute(
+                """
+                INSERT INTO agendamentos (
+                    codigo, telefone, servico_id, profissional_id,
+                    inicio, duracao_minutos, status, criado_em, cancelado_em, cancelado_por
+                ) VALUES (?, ?, ?, ?, ?, ?, 'confirmado', ?, NULL, NULL)
+                """,
+                (
+                    codigo,
+                    telefone,
+                    servico_id,
+                    profissional_id,
+                    inicio_naive.isoformat(),
+                    duracao_minutos,
+                    ref_agora.isoformat(),
+                ),
+            )
+            ag_id = int(cur_ag.lastrowid)
+
+            cur_not = self._conn.execute(
+                """
+                INSERT INTO notificacoes_recepcao (
+                    agendamento_id, codigo, tipo, mensagem, criado_em
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    ag_id,
+                    codigo,
+                    tipo_notificacao,
+                    mensagem,
+                    ref_agora.isoformat(),
+                ),
+            )
+            not_id = int(cur_not.lastrowid)
+
+        agendamento = AgendamentoRegistro(
+            id=ag_id,
+            codigo=codigo,
+            telefone=telefone,
+            servico_id=servico_id,
+            profissional_id=profissional_id,
+            inicio=inicio_naive,
+            duracao_minutos=duracao_minutos,
+            status="confirmado",
+            criado_em=ref_agora,
+            cancelado_em=None,
+            cancelado_por=None,
         )
         notificacao = NotificacaoRegistro(
             id=not_id,
@@ -401,24 +668,32 @@ class RepositorioSQLite:
         self,
         codigo: str,
         agora: datetime,
+        *,
+        origem: Literal["cliente", "salao"] = "cliente",
     ) -> AgendamentoRegistro | None:
         """Cancela um agendamento confirmado, liberando o slot na agenda."""
         ref_agora = _normalizar_naive(agora)
-        atual = self.obter_agendamento_por_codigo(codigo)
-        if atual is None or atual.status != "confirmado":
-            return None
+        with self._transacao_imediata():
+            row = self._conn.execute(
+                "SELECT * FROM agendamentos WHERE UPPER(codigo) = UPPER(?)",
+                (codigo.strip(),),
+            ).fetchone()
+            if row is None or row["status"] != "confirmado":
+                return None
 
-        with self._conn:
             self._conn.execute(
                 """
                 UPDATE agendamentos
-                SET status = 'cancelado', cancelado_em = ?
+                SET status = 'cancelado', cancelado_em = ?, cancelado_por = ?
                 WHERE id = ? AND status = 'confirmado'
                 """,
-                (ref_agora.isoformat(), atual.id),
+                (ref_agora.isoformat(), origem, row["id"]),
             )
-
-        return self.obter_agendamento_por_codigo(atual.codigo)
+            atualizado = self._conn.execute(
+                "SELECT * FROM agendamentos WHERE id = ?",
+                (row["id"],),
+            ).fetchone()
+            return self._row_para_agendamento(atualizado)
 
     def remarcar_agendamento(
         self,
@@ -430,33 +705,37 @@ class RepositorioSQLite:
         novo_inicio: datetime,
         duracao_minutos: int,
         agora: datetime,
-        montar_mensagem_notificacao: Any,
+        montar_mensagem_notificacao: Callable[[str], str],
     ) -> tuple[AgendamentoRegistro, NotificacaoRegistro]:
         """Remarcação atômica: só cancela o original quando o novo agendamento é gravado."""
         ref_agora = _normalizar_naive(agora)
         inicio_naive = _normalizar_naive(novo_inicio)
-        antigo = self.obter_agendamento_por_codigo(codigo_antigo)
-        if antigo is None or antigo.status != "confirmado":
-            raise ValueError(f"Agendamento original '{codigo_antigo}' não está mais ativo.")
 
-        novo_codigo = self._gerar_codigo_unico()
-        mensagem = montar_mensagem_notificacao(novo_codigo)
+        with self._transacao_imediata():
+            row_antigo = self._conn.execute(
+                "SELECT id, status FROM agendamentos WHERE UPPER(codigo) = UPPER(?)",
+                (codigo_antigo.strip(),),
+            ).fetchone()
+            if row_antigo is None or row_antigo["status"] != "confirmado":
+                raise ValueError(f"Agendamento original '{codigo_antigo}' não está mais ativo.")
 
-        with self._conn:
+            novo_codigo = self._gerar_codigo_unico()
+            mensagem = montar_mensagem_notificacao(novo_codigo)
+
             self._conn.execute(
                 """
                 UPDATE agendamentos
-                SET status = 'cancelado', cancelado_em = ?
+                SET status = 'cancelado', cancelado_em = ?, cancelado_por = 'remarcacao'
                 WHERE id = ? AND status = 'confirmado'
                 """,
-                (ref_agora.isoformat(), antigo.id),
+                (ref_agora.isoformat(), row_antigo["id"]),
             )
             cur_ag = self._conn.execute(
                 """
                 INSERT INTO agendamentos (
                     codigo, telefone, servico_id, profissional_id,
-                    inicio, duracao_minutos, status, criado_em, cancelado_em
-                ) VALUES (?, ?, ?, ?, ?, ?, 'confirmado', ?, NULL)
+                    inicio, duracao_minutos, status, criado_em, cancelado_em, cancelado_por
+                ) VALUES (?, ?, ?, ?, ?, ?, 'confirmado', ?, NULL, NULL)
                 """,
                 (
                     novo_codigo,
@@ -496,6 +775,7 @@ class RepositorioSQLite:
             status="confirmado",
             criado_em=ref_agora,
             cancelado_em=None,
+            cancelado_por=None,
         )
         notificacao = NotificacaoRegistro(
             id=not_id,
@@ -509,10 +789,16 @@ class RepositorioSQLite:
 
     # --- Notificações ---
 
-    def listar_notificacoes(self) -> list[NotificacaoRegistro]:
-        rows = self._conn.execute(
-            "SELECT * FROM notificacoes_recepcao ORDER BY id ASC"
-        ).fetchall()
+    def listar_notificacoes(self, *, limite: int | None = None) -> list[NotificacaoRegistro]:
+        sql = "SELECT * FROM notificacoes_recepcao ORDER BY id DESC"
+        params: list[Any] = []
+        if limite is not None:
+            sql += " LIMIT ?"
+            params.append(limite)
+        else:
+            sql = "SELECT * FROM notificacoes_recepcao ORDER BY id ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
         return [
             NotificacaoRegistro(
                 id=r["id"],
@@ -536,7 +822,7 @@ class RepositorioSQLite:
         agora: datetime,
     ) -> HandoffRegistro:
         ref_agora = _normalizar_naive(agora)
-        with self._conn:
+        with self._transacao_imediata():
             cur = self._conn.execute(
                 """
                 INSERT INTO handoffs (telefone, motivo, contexto_json, status, criado_em)
@@ -562,9 +848,10 @@ class RepositorioSQLite:
 
     def listar_handoffs(self, *, apenas_pendentes: bool = True) -> list[HandoffRegistro]:
         where = "WHERE status = 'pendente'" if apenas_pendentes else ""
-        rows = self._conn.execute(
-            f"SELECT * FROM handoffs {where} ORDER BY id ASC"
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM handoffs {where} ORDER BY id DESC",
+            ).fetchall()
         return [
             HandoffRegistro(
                 id=r["id"],
@@ -576,3 +863,12 @@ class RepositorioSQLite:
             )
             for r in rows
         ]
+
+    def resolver_handoff(self, handoff_id: int) -> bool:
+        """Marca um pedido de atendimento humano como resolvido pelo painel."""
+        with self._transacao_imediata():
+            cur = self._conn.execute(
+                "UPDATE handoffs SET status = 'resolvido' WHERE id = ? AND status = 'pendente'",
+                (handoff_id,),
+            )
+            return cur.rowcount == 1

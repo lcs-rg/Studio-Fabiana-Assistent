@@ -139,7 +139,7 @@ python -m unittest discover -s tests -v
 
 Máquina de estados determinística por telefone persistida em SQLite
 (`salao_bot/repositorio.py` e `salao_bot/conversa.py`), sem dependência da Meta
-e sem LLM. Usa o fuso horário IANA explícito de `salao.yaml` (`America/Sao_Paulo`).
+e sem LLM. Usa o fuso horário IANA explícito de `salao.yaml` (`America/Fortaleza`).
 
 ### Rodar o simulador local em terminal
 
@@ -155,4 +155,27 @@ agendamento direto + conflito resolvido priorizando horário):
 ```bash
 python scripts/simulador.py --demo
 ```
+
+## Etapa 3 — Trava de reserva, idempotência e painel do dia
+
+- **Reserva com trava (`BEGIN IMMEDIATE`):** revalida o slot antes de gravar;
+  em confirmações simultâneas, uma vence e a outra recebe alternativas reais.
+- **Idempotência por `message_id`:** reprocessar a mesma mensagem não duplica
+  agendamento nem notificação à recepcionista.
+- **Interface `NotificadorRecepcao`** (`salao_bot/notificacao.py`): desacopla
+  notificação em log/painel (MVP) do futuro envio via WhatsApp (Etapa 4).
+- **Painel web do dia** (`salao_bot/painel.py`, FastAPI + HTML simples legível
+  no celular): agenda por profissional, navegação entre dias, cancelamento pelo
+  salão (liberando o slot) e pedidos de handoff em destaque.
+
+### Abrir o painel localmente
+
+Defina `PANEL_TOKEN` no ambiente (ou no `.env`, nunca no código) e rode:
+
+```bash
+PANEL_TOKEN=seu_token_seguro python scripts/rodar_painel.py --db simulador_local.db
+```
+
+Depois abra no navegador: `http://127.0.0.1:8000/painel?token=seu_token_seguro`
+
 

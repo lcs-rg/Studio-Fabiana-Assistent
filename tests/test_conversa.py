@@ -325,7 +325,7 @@ class FluxoConversaTests(unittest.TestCase):
     def test_fuso_horario_iana_usado_no_relogio_padrao(self) -> None:
         agora_salao = agora_no_fuso_salao(self.config)
         self.assertIsNone(agora_salao.tzinfo)
-        self.assertEqual(self.config.salao.fuso_horario, "America/Sao_Paulo")
+        self.assertEqual(self.config.salao.fuso_horario, "America/Fortaleza")
 
 
 if __name__ == "__main__":

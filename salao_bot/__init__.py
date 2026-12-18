@@ -25,8 +25,14 @@ from salao_bot.disponibilidade import (
     horario_esta_livre,
     listar_horarios_livres,
 )
+from salao_bot.notificacao import (
+    NotificadorLogPainel,
+    NotificadorRecepcao,
+)
+from salao_bot.painel import criar_app_painel
 from salao_bot.repositorio import (
     AgendamentoRegistro,
+    ConflitoReservaError,
     HandoffRegistro,
     NotificacaoRegistro,
     RepositorioSQLite,
@@ -38,11 +44,14 @@ __all__ = [
     "AgendamentoRegistro",
     "AlternativaHorario",
     "ConfigSalao",
+    "ConflitoReservaError",
     "DiaSemana",
     "HandoffRegistro",
     "IntervaloHorario",
     "MotorConversa",
     "NotificacaoRegistro",
+    "NotificadorLogPainel",
+    "NotificadorRecepcao",
     "OpcaoResposta",
     "ProfissionalConfig",
     "RegrasConfig",
@@ -56,6 +65,7 @@ __all__ = [
     "buscar_alternativas_mesma_profissional",
     "buscar_alternativas_mesmo_horario",
     "carregar_config_salao",
+    "criar_app_painel",
     "horario_esta_livre",
     "listar_horarios_livres",
 ]
