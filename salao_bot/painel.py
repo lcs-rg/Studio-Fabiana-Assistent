@@ -252,239 +252,137 @@ def _renderizar_html_painel(
   <title>Painel do Dia — {html.escape(config.salao.nome)}</title>
   <style>
     :root {{
-      --bg: #f6f4f0;
+      --bg: #f4f4f5;
       --card: #ffffff;
-      --texto: #1e1b18;
-      --muted: #5c554e;
-      --borda: #e2dcd3;
-      --primaria: #6b3e26;
+      --texto: #18181b;
+      --muted: #63636b;
+      --borda: #e4e4e7;
+      --acento: #b08d57;
+      --primaria: #18181b;
       --perigo: #b42318;
-      --perigo-bg: #fef3f2;
-      --aviso-bg: #fff7ed;
-      --aviso-borda: #ea580c;
-      --ok-bg: #ecfdf3;
-      --ok-texto: #027a48;
+      --perigo-bg: #fef2f2;
+      --ok-bg: #f0fdf4;
+      --ok-texto: #15803d;
     }}
     * {{ box-sizing: border-box; }}
     body {{
-      margin: 0;
-      padding: 16px;
+      margin: 0; padding: 20px 16px 32px;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      font-size: 18px;
-      line-height: 1.45;
-      background: var(--bg);
-      color: var(--texto);
+      font-size: 17px; line-height: 1.45;
+      background: var(--bg); color: var(--texto);
     }}
-    .container {{
-      max-width: 720px;
-      margin: 0 auto;
-    }}
-    header {{
-      margin-bottom: 16px;
+    .container {{ max-width: 680px; margin: 0 auto; }}
+    header {{ margin-bottom: 18px; }}
+    .eyebrow {{
+      font-size: 0.72rem; letter-spacing: 0.16em; text-transform: uppercase;
+      color: var(--acento); font-weight: 700;
     }}
     h1 {{
-      font-size: 1.5rem;
-      margin: 0 0 6px 0;
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 1.9rem; font-weight: 600; margin: 4px 0 2px;
     }}
     h2 {{
-      font-size: 1.2rem;
-      margin: 0 0 12px 0;
+      font-size: 0.8rem; letter-spacing: 0.12em; text-transform: uppercase;
+      color: var(--muted); margin: 22px 0 10px;
     }}
-    h3 {{
-      font-size: 1.1rem;
-      margin: 0;
+    h3 {{ font-size: 1.08rem; margin: 0; }}
+    .selo-demo {{ color: var(--muted); font-size: 0.85rem; }}
+    .stats {{ display: flex; gap: 8px; margin: 16px 0 4px; }}
+    .stat {{
+      flex: 1; background: var(--card); border: 1px solid var(--borda);
+      border-radius: 14px; padding: 12px 14px;
     }}
-    .selo-demo {{
-      display: inline-block;
-      font-size: 0.85rem;
-      background: #efe9df;
-      color: #52483e;
-      padding: 4px 10px;
-      border-radius: 6px;
-      margin-bottom: 8px;
-    }}
-    .nav-dias {{
-      display: flex;
-      gap: 8px;
-      flex-wrap: wrap;
-      margin: 12px 0;
-    }}
-    .data-atual {{
-      font-size: 1.25rem;
-      font-weight: 700;
-      margin: 8px 0 4px 0;
-    }}
-    .resumo {{
-      color: var(--muted);
-      font-size: 0.95rem;
-      margin-bottom: 12px;
-    }}
+    .stat b {{ display: block; font-size: 1.5rem; line-height: 1.15; }}
+    .stat span {{ font-size: 0.78rem; color: var(--muted); }}
+    .nav-dias {{ display: flex; gap: 8px; margin-top: 12px; }}
     .card {{
-      background: var(--card);
-      border: 1px solid var(--borda);
-      border-radius: 12px;
-      padding: 16px;
-      margin-bottom: 16px;
-      box-shadow: 0 1px 2px rgba(0,0,0,0.04);
+      background: var(--card); border: 1px solid var(--borda);
+      border-radius: 16px; padding: 16px; margin-bottom: 12px;
     }}
-    .card-handoff {{
-      background: var(--aviso-bg);
-      border: 2px solid var(--aviso-borda);
-    }}
-    .card-handoff-ok {{
-      background: var(--ok-bg);
-      border: 1px solid #a6f4c5;
-    }}
+    .card-handoff {{ background: var(--perigo-bg); border: 1.5px solid #f0b8b2; }}
+    .card-handoff h2 {{ color: var(--perigo); margin-top: 0; }}
+    .card-handoff-ok {{ background: var(--card); }}
+    .card-handoff-ok h2 {{ margin-top: 0; }}
     .handoff-item {{
-      border-top: 1px solid #fed7aa;
-      padding-top: 12px;
-      margin-top: 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
+      border-top: 1px solid #f3d2ce; padding-top: 12px; margin-top: 12px;
+      display: flex; flex-direction: column; gap: 10px;
     }}
-    .handoff-item:first-of-type {{
-      border-top: none;
-      padding-top: 0;
-      margin-top: 0;
-    }}
+    .handoff-item:first-of-type {{ border-top: none; padding-top: 0; margin-top: 0; }}
+    .handoff-motivo {{ font-weight: 600; }}
     .prof-cabecalho {{
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 12px;
-      padding-bottom: 8px;
-      border-bottom: 1px solid var(--borda);
+      display: flex; justify-content: space-between; align-items: baseline;
+      flex-wrap: wrap; gap: 8px; margin-bottom: 4px;
     }}
     .badge {{
-      display: inline-block;
-      padding: 4px 10px;
-      border-radius: 999px;
-      font-size: 0.85rem;
-      font-weight: 600;
+      display: inline-block; padding: 3px 10px; border-radius: 999px;
+      font-size: 0.8rem; font-weight: 600; color: var(--muted);
+      border: 1px solid var(--borda); background: #fafafa;
     }}
-    .badge-ok {{ background: var(--ok-bg); color: var(--ok-texto); }}
-    .badge-aviso {{ background: var(--aviso-bg); color: #c2410c; }}
-    .badge-neutro {{ background: #eee; color: #555; }}
+    .badge-aviso {{ color: var(--perigo); border-color: #f0b8b2; background: var(--perigo-bg); }}
     .agendamento {{
-      border: 1px solid var(--borda);
-      border-radius: 10px;
-      padding: 12px;
-      margin-bottom: 10px;
-      background: #fcfbfa;
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px;
+      border-top: 1px solid var(--borda); padding: 14px 0 4px; margin-top: 10px;
     }}
-    .ag-topo {{
-      display: flex;
-      justify-content: space-between;
-      align-items: baseline;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 4px;
-    }}
-    .ag-hora {{
-      font-size: 1.15rem;
-      font-weight: 700;
-    }}
-    .ag-codigo {{
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.9rem;
-      background: #efe9df;
-      padding: 2px 8px;
-      border-radius: 6px;
-    }}
-    .ag-servico {{
-      font-weight: 600;
-    }}
-    .ag-cliente {{
-      color: var(--muted);
-      font-size: 0.95rem;
-    }}
-    .ag-acoes {{
-      margin-top: 10px;
-    }}
+    .ag-topo {{ display: flex; flex-direction: column; min-width: 96px; }}
+    .ag-hora {{ font-size: 1.25rem; font-weight: 700; white-space: nowrap; }}
+    .ag-codigo {{ font-size: 0.75rem; color: var(--muted); }}
+    .ag-servico {{ font-weight: 600; }}
+    .ag-cliente {{ color: var(--muted); font-size: 0.9rem; width: 100%; }}
+    .ag-acoes {{ margin-left: auto; }}
     .ag-cancelado {{
-      color: var(--muted);
-      text-decoration: line-through;
-      background: #f5f5f5;
-      font-size: 0.9rem;
-      padding: 8px 10px;
+      color: var(--muted); text-decoration: line-through;
+      font-size: 0.88rem; padding: 8px 0; border-top: 1px solid var(--borda);
     }}
     .subtitulo {{
-      font-size: 0.9rem;
-      font-weight: 600;
-      color: var(--muted);
-      margin: 12px 0 6px 0;
+      font-size: 0.78rem; letter-spacing: 0.1em; text-transform: uppercase;
+      font-weight: 700; color: var(--muted); margin: 14px 0 4px;
     }}
     .btn {{
-      display: inline-block;
-      min-height: 46px;
-      padding: 10px 16px;
-      border-radius: 8px;
-      font-size: 1rem;
-      font-weight: 600;
-      text-decoration: none;
-      text-align: center;
-      cursor: pointer;
-      border: none;
+      display: inline-block; min-height: 48px; padding: 12px 18px;
+      border-radius: 12px; font-size: 1rem; font-weight: 600;
+      text-decoration: none; text-align: center; cursor: pointer; border: none;
     }}
+    .btn:active {{ transform: scale(0.985); }}
+    @media (prefers-reduced-motion: reduce) {{ .btn:active {{ transform: none; }} }}
     .btn-nav {{
-      background: var(--card);
-      color: var(--texto);
-      border: 1px solid var(--borda);
-      flex: 1;
-      min-width: 110px;
+      background: var(--card); color: var(--texto);
+      border: 1px solid var(--borda); flex: 1;
     }}
+    .btn-hoje {{ background: var(--primaria); color: #ffffff; border-color: var(--primaria); }}
     .btn-perigo {{
-      background: var(--perigo);
-      color: #ffffff;
-      width: 100%;
+      background: transparent; color: var(--perigo);
+      border: 1px solid #e7c4c0; min-height: 44px; padding: 9px 16px; font-size: 0.92rem;
     }}
-    .btn-secundario {{
-      background: var(--primaria);
-      color: #ffffff;
-      width: 100%;
-    }}
+    .btn-secundario {{ background: var(--primaria); color: #ffffff; width: 100%; }}
     .alerta {{
-      padding: 12px 14px;
-      border-radius: 10px;
-      margin-bottom: 14px;
-      font-weight: 500;
+      padding: 12px 14px; border-radius: 12px; margin-bottom: 14px; font-weight: 500;
     }}
     .alerta-ok {{
-      background: var(--ok-bg);
-      color: var(--ok-texto);
-      border: 1px solid #a6f4c5;
+      background: var(--ok-bg); color: var(--ok-texto); border: 1px solid #bbf7d0;
     }}
-    .vazio {{
-      color: var(--muted);
-      margin: 0;
-    }}
-    .meta {{
-      color: var(--muted);
-      font-size: 0.88rem;
-    }}
-    .notif-lista {{
-      margin: 0;
-      padding-left: 18px;
-    }}
-    .notif-item {{
-      margin-bottom: 8px;
-      font-size: 0.95rem;
+    .vazio {{ color: var(--muted); margin: 6px 0 2px; }}
+    .meta {{ color: var(--muted); font-size: 0.85rem; }}
+    .notif-lista {{ margin: 0; padding-left: 18px; }}
+    .notif-item {{ margin-bottom: 8px; font-size: 0.92rem; }}
+    a:focus-visible, button:focus-visible {{
+      outline: 3px solid var(--acento); outline-offset: 2px;
     }}
   </style>
 </head>
 <body>
   <main class="container">
     <header>
+      <div class="eyebrow">{html.escape(config.salao.nome)} · Painel do dia</div>
+      <h1>{html.escape(_formatar_data_extenso(data_alvo))}</h1>
       <div class="selo-demo">MVP · Dados fictícios editáveis · Fuso: {html.escape(config.salao.fuso_horario)}</div>
-      <h1>{html.escape(config.salao.nome)}</h1>
-      <div class="data-atual">{html.escape(_formatar_data_extenso(data_alvo))}</div>
-      <div class="resumo">{total_confirmados} agendamento(s) confirmado(s) neste dia</div>
+      <div class="stats">
+        <div class="stat"><b>{total_confirmados}</b><span>agendamentos hoje</span></div>
+        <div class="stat"><b>{len(handoffs_pendentes)}</b><span>aguardando humano</span></div>
+        <div class="stat"><b>{len(notificacoes_recentes)}</b><span>avisos à recepção</span></div>
+      </div>
       <nav class="nav-dias" aria-label="Navegação de dias">
         <a class="btn btn-nav" href="{html.escape(_url_painel(token, dia_anterior))}">← Dia anterior</a>
-        <a class="btn btn-nav" href="{html.escape(_url_painel(token, hoje))}">Hoje</a>
+        <a class="btn btn-nav btn-hoje" href="{html.escape(_url_painel(token, hoje))}">Hoje</a>
         <a class="btn btn-nav" href="{html.escape(_url_painel(token, dia_seguinte))}">Próximo dia →</a>
       </nav>
     </header>
