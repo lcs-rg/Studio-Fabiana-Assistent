@@ -1,0 +1,1667 @@
+"""Máquina de estados e fluxo conversacional determinístico (Etapa 2).
+
+Sem LLM e sem dependência da Meta: todas as decisões de disponibilidade,
+conflitos, alternativas, cancelamento e remarcação vêm do motor determinístico
+(`salao_bot.disponibilidade`) e do `salao.yaml`.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from datetime import date, datetime, time, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from salao_bot.config import (
+    DIAS_SEMANA_ORDEM,
+    ConfigSalao,
+    DiaSemana,
+    ProfissionalConfig,
+    ServicoConfig,
+    dia_semana_de_data,
+)
+from salao_bot.disponibilidade import (
+    AlternativaHorario,
+    SlotLivre,
+    buscar_alternativas_mesma_profissional,
+    buscar_alternativas_mesmo_horario,
+    horario_esta_livre,
+    listar_horarios_livres,
+)
+from salao_bot.repositorio import (
+    AgendamentoRegistro,
+    HandoffRegistro,
+    NotificacaoRegistro,
+    RepositorioSQLite,
+    SessaoConversa,
+)
+
+_NOMES_DIAS: dict[DiaSemana, str] = {
+    "seg": "seg",
+    "ter": "ter",
+    "qua": "qua",
+    "qui": "qui",
+    "sex": "sex",
+    "sab": "sáb",
+    "dom": "dom",
+}
+
+_MAX_SLOTS_EXIBIDOS = 12
+_MAX_DIAS_EXIBIDOS = 6
+
+
+class OpcaoResposta(BaseModel):
+    """Opção numerada exibida ao cliente (no WhatsApp vira botão ou lista)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    numero: int
+    id: str
+    label: str
+
+
+class RespostaBot(BaseModel):
+    """Resultado determinístico de um turno da conversa."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    texto: str
+    opcoes: list[OpcaoResposta] = Field(default_factory=list)
+    estado: str
+    notificacoes: list[NotificacaoRegistro] = Field(default_factory=list)
+    handoff: HandoffRegistro | None = None
+    sessao_expirada: bool = False
+
+
+def agora_no_fuso_salao(config: ConfigSalao) -> datetime:
+    """Retorna o horário local atual no fuso IANA explícito do `salao.yaml`."""
+    tz = ZoneInfo(config.salao.fuso_horario)
+    return datetime.now(tz).replace(tzinfo=None)
+
+
+def _normalizar_naive(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
+
+
+def _normalizar_texto(texto: str) -> str:
+    sem_acento = "".join(
+        ch
+        for ch in unicodedata.normalize("NFKD", texto)
+        if not unicodedata.combining(ch)
+    )
+    return re.sub(r"\s+", " ", sem_acento.strip().lower())
+
+
+def _formatar_data(d: date) -> str:
+    sigla = _NOMES_DIAS[dia_semana_de_data(d)]
+    return f"{d.strftime('%d/%m/%Y')} ({sigla})"
+
+
+def _formatar_data_hora(dt: datetime) -> str:
+    return f"{_formatar_data(dt.date())} às {dt.strftime('%H:%M')}"
+
+
+def _formatar_servico(servico: ServicoConfig) -> str:
+    texto = f"{servico.nome} ({servico.duracao_minutos} min)"
+    if servico.preco is not None:
+        texto += f" — a partir de R$ {servico.preco:.2f}".replace(".", ",")
+    return texto
+
+
+def _formatar_opcoes(opcoes: list[OpcaoResposta]) -> str:
+    return "\n".join(f"{op.numero}. {op.label}" for op in opcoes)
+
+
+def _parse_horario(texto: str) -> time | None:
+    """Interpreta horários como `10:00`, `9:30`, `14h`, `14h30`, `às 10:00`."""
+    norm = _normalizar_texto(texto)
+    m = re.fullmatch(r"(?:as\s+)?(\d{1,2})(?::(\d{2})|h(\d{2})?)", norm)
+    if not m:
+        return None
+    hora = int(m.group(1))
+    minuto_str = m.group(2) if m.group(2) is not None else (m.group(3) or "00")
+    minuto = int(minuto_str)
+    if not (0 <= hora <= 23 and 0 <= minuto <= 59):
+        return None
+    return time(hora, minuto)
+
+
+def _parse_data_e_hora_opcional(
+    texto: str,
+    agora: datetime,
+) -> tuple[date | None, time | None]:
+    """Interpreta datas (`DD/MM`, `DD/MM/YYYY`, `YYYY-MM-DD`, `hoje`, `amanha`) com hora opcional."""
+    norm = _normalizar_texto(texto)
+    hoje = agora.date()
+
+    # Separa possível horário no fim (ex.: "20/12 10:00", "amanha as 14h30")
+    horario: time | None = None
+    m_hora = re.search(r"(?:\s+(?:as\s+)?)(\d{1,2}(?::\d{2}|h(?:\d{2})?))$", norm)
+    parte_data = norm
+    if m_hora:
+        horario = _parse_horario(m_hora.group(1))
+        if horario is not None:
+            parte_data = norm[: m_hora.start()].strip()
+
+    if parte_data == "hoje":
+        return hoje, horario
+    if parte_data == "amanha":
+        return hoje + timedelta(days=1), horario
+
+    m_iso = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", parte_data)
+    if m_iso:
+        try:
+            return date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))), horario
+        except ValueError:
+            return None, None
+
+    m_br = re.fullmatch(r"(\d{1,2})/(\d{1,2})(?:/(\d{4}))?", parte_data)
+    if m_br:
+        dia = int(m_br.group(1))
+        mes = int(m_br.group(2))
+        ano = int(m_br.group(3)) if m_br.group(3) else hoje.year
+        try:
+            d = date(ano, mes, dia)
+            if m_br.group(3) is None and d < hoje - timedelta(days=1):
+                d = date(ano + 1, mes, dia)
+            return d, horario
+        except ValueError:
+            return None, None
+
+    return None, None
+
+
+def _detectar_fora_do_fluxo(texto_norm: str) -> str | None:
+    """Identifica perguntas básicas fora do fluxo que podem ser respondidas via `salao.yaml`."""
+    if any(
+        termo in texto_norm
+        for termo in ("preco", "valor", "quanto custa", "quanto e", "tabela de preco")
+    ):
+        return "preco"
+    if any(
+        termo in texto_norm
+        for termo in (
+            "horario de funcionamento",
+            "que horas abre",
+            "que horas fecha",
+            "expediente",
+            "funcionamento",
+            "abre domingo",
+            "abre sabado",
+            "funciona domingo",
+            "funciona sabado",
+        )
+    ):
+        return "expediente"
+    if any(
+        termo in texto_norm
+        for termo in (
+            "quais servicos",
+            "que servicos",
+            "servicos voces",
+            "quanto tempo dura",
+            "duracao",
+            "o que voces fazem",
+        )
+    ):
+        return "servicos"
+    return None
+
+
+class MotorConversa:
+    """Orquestrador determinístico do fluxo conversacional por telefone."""
+
+    def __init__(
+        self,
+        config: ConfigSalao,
+        repositorio: RepositorioSQLite,
+        *,
+        expiracao_sessao_minutos: int = 30,
+    ) -> None:
+        self.config = config
+        self.repo = repositorio
+        self.expiracao_sessao_minutos = expiracao_sessao_minutos
+
+    def processar_mensagem(
+        self,
+        telefone: str,
+        texto: str,
+        *,
+        agora: datetime | None = None,
+    ) -> RespostaBot:
+        ref_agora = _normalizar_naive(agora or agora_no_fuso_salao(self.config))
+        sessao, expirou = self.repo.carregar_sessao(
+            telefone=telefone,
+            agora=ref_agora,
+            expiracao_minutos=self.expiracao_sessao_minutos,
+        )
+
+        texto_limpo = texto.strip()
+        texto_norm = _normalizar_texto(texto_limpo)
+
+        # Comandos globais acessíveis de qualquer estado
+        if texto_norm in {
+            "humano",
+            "/humano",
+            "atendente",
+            "dona",
+            "falar com humano",
+            "falar com pessoa",
+            "falar com uma pessoa",
+            "quero falar com humano",
+        }:
+            return self._executar_handoff(
+                sessao=sessao,
+                motivo="solicitacao_cliente",
+                ultima_mensagem=texto_limpo,
+                agora=ref_agora,
+                sessao_expirada=expirou,
+            )
+
+        if texto_norm in {"cancelar", "/cancelar", "desmarcar", "quero cancelar"}:
+            return self._iniciar_cancelamento(
+                sessao=sessao,
+                agora=ref_agora,
+                sessao_expirada=expirou,
+            )
+
+        if texto_norm in {"remarcar", "/remarcar", "reagendar", "quero remarcar"}:
+            return self._iniciar_remarcacao(
+                sessao=sessao,
+                agora=ref_agora,
+                sessao_expirada=expirou,
+            )
+
+        if texto_norm in {"menu", "/menu", "inicio", "recomecar", "voltar ao inicio"}:
+            sessao.estado = "inicio"
+            sessao.dados = {}
+            return self._iniciar_agendamento(
+                sessao=sessao,
+                agora=ref_agora,
+                prefixo="Voltando ao início.",
+                sessao_expirada=expirou,
+            )
+
+        # Se a sessão expirou, reinicia limpa e informa antes de apresentar o menu
+        if expirou:
+            return self._iniciar_agendamento(
+                sessao=sessao,
+                agora=ref_agora,
+                prefixo="Sua sessão anterior expirou por inatividade. Vamos recomeçar do início.",
+                sessao_expirada=True,
+            )
+
+        handlers = {
+            "inicio": self._estado_inicio,
+            "escolhendo_servico": self._estado_escolhendo_servico,
+            "escolhendo_profissional": self._estado_escolhendo_profissional,
+            "escolhendo_dia": self._estado_escolhendo_dia,
+            "escolhendo_horario": self._estado_escolhendo_horario,
+            "conflito_prioridade": self._estado_conflito_prioridade,
+            "escolhendo_alternativa": self._estado_escolhendo_alternativa,
+            "confirmando": self._estado_confirmando,
+            "cancelando_escolhendo": self._estado_cancelando_escolhendo,
+            "cancelando_confirmando": self._estado_cancelando_confirmando,
+            "cancelando_fora_prazo": self._estado_cancelando_fora_prazo,
+            "remarcando_escolhendo": self._estado_remarcando_escolhendo,
+        }
+        handler = handlers.get(sessao.estado, self._estado_inicio)
+        return handler(sessao, texto_limpo, texto_norm, ref_agora)
+
+    # --- Helpers de estado e resposta ---
+
+    def _salvar_e_responder(
+        self,
+        sessao: SessaoConversa,
+        agora: datetime,
+        *,
+        texto: str,
+        opcoes: list[OpcaoResposta] | None = None,
+        notificacoes: list[NotificacaoRegistro] | None = None,
+        handoff: HandoffRegistro | None = None,
+        sessao_expirada: bool = False,
+    ) -> RespostaBot:
+        self.repo.salvar_sessao(sessao, agora)
+        return RespostaBot(
+            texto=texto,
+            opcoes=opcoes or [],
+            estado=sessao.estado,
+            notificacoes=notificacoes or [],
+            handoff=handoff,
+            sessao_expirada=sessao_expirada,
+        )
+
+    def _resetar_contadores_erro(self, sessao: SessaoConversa) -> None:
+        sessao.dados["erros_consecutivos"] = 0
+        sessao.dados["fora_do_fluxo_count"] = 0
+
+    def _executar_handoff(
+        self,
+        *,
+        sessao: SessaoConversa,
+        motivo: str,
+        ultima_mensagem: str,
+        agora: datetime,
+        mensagem_customizada: str | None = None,
+        sessao_expirada: bool = False,
+    ) -> RespostaBot:
+        contexto = {
+            "estado_anterior": sessao.estado,
+            "ultima_mensagem": ultima_mensagem,
+            "dados_sessao": {
+                k: v
+                for k, v in sessao.dados.items()
+                if k in {"servico_id", "profissional_id", "data_alvo", "horario_desejado", "remarcando_codigo"}
+            },
+        }
+        handoff = self.repo.registrar_handoff(
+            telefone=sessao.telefone,
+            motivo=motivo,
+            contexto=contexto,
+            agora=agora,
+        )
+        sessao.estado = "inicio"
+        sessao.dados = {}
+        texto = mensagem_customizada or (
+            "Encaminhei seu pedido para atendimento humano com a equipe do salão. "
+            "Uma pessoa vai te responder por aqui em breve.\n"
+            "(Se quiser iniciar um novo agendamento depois, é só mandar uma mensagem.)"
+        )
+        return self._salvar_e_responder(
+            sessao,
+            agora,
+            texto=texto,
+            handoff=handoff,
+            sessao_expirada=sessao_expirada,
+        )
+
+    def _responder_fora_do_fluxo_ou_erro(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+        *,
+        prompt_atual: str,
+        opcoes_atuais: list[OpcaoResposta],
+    ) -> RespostaBot:
+        tipo_fora = _detectar_fora_do_fluxo(texto_norm)
+        if tipo_fora is not None:
+            count = int(sessao.dados.get("fora_do_fluxo_count", 0)) + 1
+            sessao.dados["fora_do_fluxo_count"] = count
+            if count >= 2:
+                return self._executar_handoff(
+                    sessao=sessao,
+                    motivo="insistencia_fora_do_fluxo",
+                    ultima_mensagem=texto_limpo,
+                    agora=agora,
+                    mensagem_customizada=(
+                        "Como você precisa de informações além do agendamento automático, "
+                        "encaminhei sua conversa para uma pessoa do salão te responder em breve."
+                    ),
+                )
+
+            info = self._montar_resposta_basica(tipo_fora)
+            corpo = f"{info}\n\nVoltando ao seu atendimento:\n{prompt_atual}"
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto=corpo,
+                opcoes=opcoes_atuais,
+            )
+
+        erros = int(sessao.dados.get("erros_consecutivos", 0)) + 1
+        sessao.dados["erros_consecutivos"] = erros
+        if erros >= 2:
+            return self._executar_handoff(
+                sessao=sessao,
+                motivo="nao_entendeu_2x",
+                ultima_mensagem=texto_limpo,
+                agora=agora,
+                mensagem_customizada=(
+                    "Não consegui entender sua escolha. Para não te atrapalhar, "
+                    "encaminhei seu pedido para uma pessoa do salão continuar o atendimento."
+                ),
+            )
+
+        corpo = (
+            "Desculpe, não entendi essa opção. Por favor, escolha um dos números abaixo "
+            "(ou digite 'humano', 'cancelar' ou 'remarcar'):\n\n"
+            f"{prompt_atual}"
+        )
+        return self._salvar_e_responder(
+            sessao,
+            agora,
+            texto=corpo,
+            opcoes=opcoes_atuais,
+        )
+
+    def _montar_resposta_basica(self, tipo: str) -> str:
+        if tipo == "expediente":
+            linhas = ["Nosso horário de funcionamento configurado:"]
+            for dia in DIAS_SEMANA_ORDEM:
+                intervalo = self.config.expediente[dia]
+                rotulo = _NOMES_DIAS[dia].capitalize()
+                if intervalo is None:
+                    linhas.append(f"- {rotulo}: fechado")
+                else:
+                    linhas.append(
+                        f"- {rotulo}: {intervalo.inicio.strftime('%H:%M')} às {intervalo.fim.strftime('%H:%M')}"
+                    )
+            return "\n".join(linhas)
+
+        if tipo == "servicos":
+            linhas = ["Serviços disponíveis para agendamento:"]
+            for srv in self.config.servicos:
+                linhas.append(f"- {_formatar_servico(srv)}")
+            return "\n".join(linhas)
+
+        # tipo == "preco"
+        return (
+            "Os preços ainda não estão disponíveis por aqui no bot. "
+            "Se quiser confirmar valores com a equipe, digite 'humano'."
+        )
+
+    # --- Prompts reutilizáveis ---
+
+    def _opcoes_servicos(self) -> list[OpcaoResposta]:
+        return [
+            OpcaoResposta(numero=idx, id=srv.id, label=_formatar_servico(srv))
+            for idx, srv in enumerate(self.config.servicos, start=1)
+        ]
+
+    def _prompt_servicos(self) -> tuple[str, list[OpcaoResposta]]:
+        opcoes = self._opcoes_servicos()
+        texto = (
+            "Qual serviço você gostaria de agendar?\n"
+            f"{_formatar_opcoes(opcoes)}\n\n"
+            "Digite o número da opção (ou 'cancelar', 'remarcar', 'humano')."
+        )
+        return texto, opcoes
+
+    def _opcoes_profissionais(self, servico_id: str) -> list[OpcaoResposta]:
+        profs = self.config.profissionais_do_servico(servico_id)
+        return [
+            OpcaoResposta(numero=idx, id=p.id, label=p.nome)
+            for idx, p in enumerate(profs, start=1)
+        ]
+
+    def _prompt_profissionais(self, servico: ServicoConfig) -> tuple[str, list[OpcaoResposta]]:
+        opcoes = self._opcoes_profissionais(servico.id)
+        texto = (
+            f"Serviço escolhido: {_formatar_servico(servico)}.\n"
+            "Com qual profissional você prefere agendar?\n"
+            f"{_formatar_opcoes(opcoes)}"
+        )
+        return texto, opcoes
+
+    def _opcoes_dias_abertos(self, agora: datetime) -> list[OpcaoResposta]:
+        hoje = agora.date()
+        limite = hoje + timedelta(days=self.config.regras.janela_maxima_dias)
+        opcoes: list[OpcaoResposta] = []
+        cursor = hoje
+        while cursor <= limite and len(opcoes) < _MAX_DIAS_EXIBIDOS:
+            if self.config.expediente[dia_semana_de_data(cursor)] is not None:
+                opcoes.append(
+                    OpcaoResposta(
+                        numero=len(opcoes) + 1,
+                        id=cursor.isoformat(),
+                        label=_formatar_data(cursor),
+                    )
+                )
+            cursor += timedelta(days=1)
+        return opcoes
+
+    def _prompt_dias(
+        self,
+        servico: ServicoConfig,
+        prof: ProfissionalConfig,
+        agora: datetime,
+    ) -> tuple[str, list[OpcaoResposta]]:
+        opcoes = self._opcoes_dias_abertos(agora)
+        texto = (
+            f"Profissional: {prof.nome} | Serviço: {servico.nome}.\n"
+            "Para qual dia você deseja agendar?\n"
+            f"{_formatar_opcoes(opcoes)}\n\n"
+            "Digite o número do dia, uma data (ex.: 20/12) ou data e horário (ex.: 20/12 10:00)."
+        )
+        return texto, opcoes
+
+    def _prompt_horarios(
+        self,
+        servico: ServicoConfig,
+        prof: ProfissionalConfig,
+        data_alvo: date,
+        slots: list[SlotLivre],
+    ) -> tuple[str, list[OpcaoResposta]]:
+        exibidos = slots[:_MAX_SLOTS_EXIBIDOS]
+        opcoes = [
+            OpcaoResposta(
+                numero=idx,
+                id=slot.inicio.isoformat(),
+                label=slot.inicio.strftime("%H:%M"),
+            )
+            for idx, slot in enumerate(exibidos, start=1)
+        ]
+        extra = ""
+        if len(slots) > _MAX_SLOTS_EXIBIDOS:
+            extra = f"\n(Mostrando os primeiros {_MAX_SLOTS_EXIBIDOS} horários livres.)"
+        texto = (
+            f"Horários livres com {prof.nome} em {_formatar_data(data_alvo)} "
+            f"para {servico.nome} ({servico.duracao_minutos} min):\n"
+            f"{_formatar_opcoes(opcoes)}{extra}\n\n"
+            "Digite o número da opção ou digite outro horário desejado (ex.: 14:00)."
+        )
+        return texto, opcoes
+
+    def _prompt_conflito_prioridade(
+        self,
+        prof: ProfissionalConfig,
+        data_alvo: date,
+        horario: time,
+    ) -> tuple[str, list[OpcaoResposta]]:
+        opcoes = [
+            OpcaoResposta(
+                numero=1,
+                id="horario",
+                label="HORÁRIO (ver outras profissionais livres nesse horário)",
+            ),
+            OpcaoResposta(
+                numero=2,
+                id="profissional",
+                label=f"PROFISSIONAL (ver próximos horários livres com {prof.nome})",
+            ),
+        ]
+        dt = datetime.combine(data_alvo, horario)
+        texto = (
+            f"O horário {_formatar_data_hora(dt)} não está disponível com {prof.nome}.\n"
+            "O que você prioriza?\n"
+            f"{_formatar_opcoes(opcoes)}"
+        )
+        return texto, opcoes
+
+    def _prompt_alternativas(
+        self,
+        alternativas: list[AlternativaHorario],
+        cabecalho: str,
+    ) -> tuple[str, list[OpcaoResposta]]:
+        opcoes = [
+            OpcaoResposta(
+                numero=idx,
+                id=f"{alt.profissional_id}|{alt.inicio.isoformat()}",
+                label=f"{_formatar_data_hora(alt.inicio)} — {alt.profissional_nome}",
+            )
+            for idx, alt in enumerate(alternativas, start=1)
+        ]
+        texto = (
+            f"{cabecalho}\n"
+            f"{_formatar_opcoes(opcoes)}\n\n"
+            "Digite o número da opção desejada (ou 'menu' para escolher outro dia/serviço)."
+        )
+        return texto, opcoes
+
+    def _prompt_confirmacao(
+        self,
+        servico: ServicoConfig,
+        prof: ProfissionalConfig,
+        inicio: datetime,
+        remarcando_codigo: str | None = None,
+    ) -> tuple[str, list[OpcaoResposta]]:
+        opcoes = [
+            OpcaoResposta(numero=1, id="confirmar", label="Confirmar agendamento"),
+            OpcaoResposta(numero=2, id="voltar", label="Escolher outro dia/horário"),
+        ]
+        nota_remarcacao = (
+            f"\n(Substituindo o agendamento {remarcando_codigo} — ele só será alterado após a confirmação.)"
+            if remarcando_codigo
+            else ""
+        )
+        texto = (
+            "Resumo do agendamento:\n"
+            f"- Serviço: {_formatar_servico(servico)}\n"
+            f"- Profissional: {prof.nome}\n"
+            f"- Data/Horário: {_formatar_data_hora(inicio)}"
+            f"{nota_remarcacao}\n\n"
+            f"{_formatar_opcoes(opcoes)}"
+        )
+        return texto, opcoes
+
+    # --- Handlers dos estados ---
+
+    def _iniciar_agendamento(
+        self,
+        *,
+        sessao: SessaoConversa,
+        agora: datetime,
+        prefixo: str | None = None,
+        sessao_expirada: bool = False,
+    ) -> RespostaBot:
+        sessao.estado = "escolhendo_servico"
+        sessao.dados = {"erros_consecutivos": 0, "fora_do_fluxo_count": 0}
+        prompt, opcoes = self._prompt_servicos()
+        saudacao = f"Olá! Bem-vinda ao {self.config.salao.nome}."
+        partes = [p for p in (prefixo, saudacao, prompt) if p]
+        return self._salvar_e_responder(
+            sessao,
+            agora,
+            texto="\n\n".join(partes),
+            opcoes=opcoes,
+            sessao_expirada=sessao_expirada,
+        )
+
+    def _estado_inicio(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+    ) -> RespostaBot:
+        tipo_fora = _detectar_fora_do_fluxo(texto_norm)
+        if tipo_fora is not None:
+            info = self._montar_resposta_basica(tipo_fora)
+            sessao.estado = "escolhendo_servico"
+            sessao.dados = {"erros_consecutivos": 0, "fora_do_fluxo_count": 1}
+            prompt, opcoes = self._prompt_servicos()
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto=f"{info}\n\nSe quiser agendar agora:\n{prompt}",
+                opcoes=opcoes,
+            )
+
+        return self._iniciar_agendamento(sessao=sessao, agora=agora)
+
+    def _estado_escolhendo_servico(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+    ) -> RespostaBot:
+        opcoes = self._opcoes_servicos()
+        servico_escolhido: ServicoConfig | None = None
+
+        if texto_norm.isdigit():
+            idx = int(texto_norm)
+            if 1 <= idx <= len(self.config.servicos):
+                servico_escolhido = self.config.servicos[idx - 1]
+        else:
+            for srv in self.config.servicos:
+                if texto_norm in {_normalizar_texto(srv.nome), _normalizar_texto(srv.id)}:
+                    servico_escolhido = srv
+                    break
+
+        if servico_escolhido is None:
+            prompt, _ = self._prompt_servicos()
+            return self._responder_fora_do_fluxo_ou_erro(
+                sessao,
+                texto_limpo,
+                texto_norm,
+                agora,
+                prompt_atual=prompt,
+                opcoes_atuais=opcoes,
+            )
+
+        self._resetar_contadores_erro(sessao)
+        sessao.dados["servico_id"] = servico_escolhido.id
+
+        # Regra do catálogo: serviço com requer_avaliacao=True faz handoff sem confirmar sozinho
+        if servico_escolhido.requer_avaliacao:
+            return self._executar_handoff(
+                sessao=sessao,
+                motivo="servico_requer_avaliacao",
+                ultima_mensagem=texto_limpo,
+                agora=agora,
+                mensagem_customizada=(
+                    f"O serviço {servico_escolhido.nome} exige uma avaliação prévia antes de confirmar o horário. "
+                    "Encaminhei seu pedido para uma pessoa do salão falar com você em breve."
+                ),
+            )
+
+        sessao.estado = "escolhendo_profissional"
+        prompt, opcoes_prof = self._prompt_profissionais(servico_escolhido)
+        return self._salvar_e_responder(sessao, agora, texto=prompt, opcoes=opcoes_prof)
+
+    def _estado_escolhendo_profissional(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+    ) -> RespostaBot:
+        servico = self.config.obter_servico(sessao.dados["servico_id"])
+        profs = self.config.profissionais_do_servico(servico.id)
+        prof_escolhida: ProfissionalConfig | None = None
+
+        if texto_norm.isdigit():
+            idx = int(texto_norm)
+            if 1 <= idx <= len(profs):
+                prof_escolhida = profs[idx - 1]
+        else:
+            for prof in profs:
+                if texto_norm in {_normalizar_texto(prof.nome), _normalizar_texto(prof.id)}:
+                    prof_escolhida = prof
+                    break
+
+        if prof_escolhida is None:
+            prompt, opcoes = self._prompt_profissionais(servico)
+            return self._responder_fora_do_fluxo_ou_erro(
+                sessao,
+                texto_limpo,
+                texto_norm,
+                agora,
+                prompt_atual=prompt,
+                opcoes_atuais=opcoes,
+            )
+
+        self._resetar_contadores_erro(sessao)
+        sessao.dados["profissional_id"] = prof_escolhida.id
+        sessao.estado = "escolhendo_dia"
+        prompt, opcoes_dias = self._prompt_dias(servico, prof_escolhida, agora)
+        sessao.dados["opcoes_dias"] = [op.id for op in opcoes_dias]
+        return self._salvar_e_responder(sessao, agora, texto=prompt, opcoes=opcoes_dias)
+
+    def _estado_escolhendo_dia(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+    ) -> RespostaBot:
+        servico = self.config.obter_servico(sessao.dados["servico_id"])
+        prof = self.config.obter_profissional(sessao.dados["profissional_id"])
+        opcoes_dias_ids: list[str] = sessao.dados.get("opcoes_dias") or [
+            op.id for op in self._opcoes_dias_abertos(agora)
+        ]
+
+        data_alvo: date | None = None
+        horario_explicito: time | None = None
+
+        if texto_norm.isdigit():
+            idx = int(texto_norm)
+            if 1 <= idx <= len(opcoes_dias_ids):
+                data_alvo = date.fromisoformat(opcoes_dias_ids[idx - 1])
+        else:
+            data_alvo, horario_explicito = _parse_data_e_hora_opcional(texto_limpo, agora)
+
+        if data_alvo is None:
+            prompt, opcoes = self._prompt_dias(servico, prof, agora)
+            sessao.dados["opcoes_dias"] = [op.id for op in opcoes]
+            return self._responder_fora_do_fluxo_ou_erro(
+                sessao,
+                texto_limpo,
+                texto_norm,
+                agora,
+                prompt_atual=prompt,
+                opcoes_atuais=opcoes,
+            )
+
+        self._resetar_contadores_erro(sessao)
+        hoje = agora.date()
+        limite_max = hoje + timedelta(days=self.config.regras.janela_maxima_dias)
+        if data_alvo < hoje or data_alvo > limite_max:
+            prompt, opcoes = self._prompt_dias(servico, prof, agora)
+            sessao.dados["opcoes_dias"] = [op.id for op in opcoes]
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto=(
+                    f"A data {_formatar_data(data_alvo)} está fora da janela permitida "
+                    f"(até {self.config.regras.janela_maxima_dias} dias a partir de hoje).\n\n"
+                    f"{prompt}"
+                ),
+                opcoes=opcoes,
+            )
+
+        if self.config.expediente[dia_semana_de_data(data_alvo)] is None:
+            prompt, opcoes = self._prompt_dias(servico, prof, agora)
+            sessao.dados["opcoes_dias"] = [op.id for op in opcoes]
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto=(
+                    f"Em {_formatar_data(data_alvo)} o salão está fechado.\n\n"
+                    f"{prompt}"
+                ),
+                opcoes=opcoes,
+            )
+
+        sessao.dados["data_alvo"] = data_alvo.isoformat()
+
+        if horario_explicito is not None:
+            return self._avaliar_horario_escolhido(
+                sessao=sessao,
+                servico=servico,
+                prof=prof,
+                data_alvo=data_alvo,
+                horario=horario_explicito,
+                agora=agora,
+            )
+
+        agendamentos = self.repo.listar_agendamentos_existentes(
+            excluir_codigo=sessao.dados.get("remarcando_codigo")
+        )
+        slots = listar_horarios_livres(
+            config=self.config,
+            servico_id=servico.id,
+            data_alvo=data_alvo,
+            agendamentos=agendamentos,
+            agora=agora,
+            profissional_id=prof.id,
+        )
+
+        if not slots:
+            alternativas_prof = buscar_alternativas_mesma_profissional(
+                config=self.config,
+                servico_id=servico.id,
+                profissional_id=prof.id,
+                data_referencia=data_alvo,
+                agendamentos=agendamentos,
+                agora=agora,
+                limite=5,
+            )
+            if alternativas_prof:
+                sessao.estado = "escolhendo_alternativa"
+                sessao.dados["alternativas"] = [
+                    {
+                        "profissional_id": alt.profissional_id,
+                        "inicio": alt.inicio.isoformat(),
+                    }
+                    for alt in alternativas_prof
+                ]
+                prompt, opcoes = self._prompt_alternativas(
+                    alternativas_prof,
+                    cabecalho=(
+                        f"{prof.nome} não tem horários livres em {_formatar_data(data_alvo)}.\n"
+                        "Próximos horários livres com ela:"
+                    ),
+                )
+                return self._salvar_e_responder(sessao, agora, texto=prompt, opcoes=opcoes)
+
+            prompt, opcoes = self._prompt_dias(servico, prof, agora)
+            sessao.dados["opcoes_dias"] = [op.id for op in opcoes]
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto=(
+                    f"{prof.nome} não tem horários livres em {_formatar_data(data_alvo)}.\n\n"
+                    f"{prompt}"
+                ),
+                opcoes=opcoes,
+            )
+
+        sessao.estado = "escolhendo_horario"
+        prompt, opcoes_horarios = self._prompt_horarios(servico, prof, data_alvo, slots)
+        sessao.dados["opcoes_horarios"] = [op.id for op in opcoes_horarios]
+        return self._salvar_e_responder(sessao, agora, texto=prompt, opcoes=opcoes_horarios)
+
+    def _estado_escolhendo_horario(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+    ) -> RespostaBot:
+        servico = self.config.obter_servico(sessao.dados["servico_id"])
+        prof = self.config.obter_profissional(sessao.dados["profissional_id"])
+        data_alvo = date.fromisoformat(sessao.dados["data_alvo"])
+        opcoes_horarios_ids: list[str] = sessao.dados.get("opcoes_horarios", [])
+
+        horario_escolhido: time | None = None
+        if texto_norm.isdigit():
+            idx = int(texto_norm)
+            if 1 <= idx <= len(opcoes_horarios_ids):
+                dt = datetime.fromisoformat(opcoes_horarios_ids[idx - 1])
+                horario_escolhido = dt.time()
+        else:
+            horario_escolhido = _parse_horario(texto_limpo)
+
+        if horario_escolhido is None:
+            agendamentos = self.repo.listar_agendamentos_existentes(
+                excluir_codigo=sessao.dados.get("remarcando_codigo")
+            )
+            slots = listar_horarios_livres(
+                config=self.config,
+                servico_id=servico.id,
+                data_alvo=data_alvo,
+                agendamentos=agendamentos,
+                agora=agora,
+                profissional_id=prof.id,
+            )
+            prompt, opcoes = self._prompt_horarios(servico, prof, data_alvo, slots)
+            sessao.dados["opcoes_horarios"] = [op.id for op in opcoes]
+            return self._responder_fora_do_fluxo_ou_erro(
+                sessao,
+                texto_limpo,
+                texto_norm,
+                agora,
+                prompt_atual=prompt,
+                opcoes_atuais=opcoes,
+            )
+
+        self._resetar_contadores_erro(sessao)
+        return self._avaliar_horario_escolhido(
+            sessao=sessao,
+            servico=servico,
+            prof=prof,
+            data_alvo=data_alvo,
+            horario=horario_escolhido,
+            agora=agora,
+        )
+
+    def _avaliar_horario_escolhido(
+        self,
+        *,
+        sessao: SessaoConversa,
+        servico: ServicoConfig,
+        prof: ProfissionalConfig,
+        data_alvo: date,
+        horario: time,
+        agora: datetime,
+    ) -> RespostaBot:
+        inicio = datetime.combine(data_alvo, horario)
+        agendamentos = self.repo.listar_agendamentos_existentes(
+            excluir_codigo=sessao.dados.get("remarcando_codigo")
+        )
+        livre = horario_esta_livre(
+            config=self.config,
+            servico_id=servico.id,
+            profissional_id=prof.id,
+            inicio=inicio,
+            agendamentos=agendamentos,
+            agora=agora,
+        )
+
+        if livre:
+            sessao.estado = "confirmando"
+            sessao.dados["inicio_escolhido"] = inicio.isoformat()
+            prompt, opcoes = self._prompt_confirmacao(
+                servico,
+                prof,
+                inicio,
+                remarcando_codigo=sessao.dados.get("remarcando_codigo"),
+            )
+            return self._salvar_e_responder(sessao, agora, texto=prompt, opcoes=opcoes)
+
+        # Conflito: perguntar explicitamente se prioriza HORÁRIO ou PROFISSIONAL
+        sessao.estado = "conflito_prioridade"
+        sessao.dados["data_alvo"] = data_alvo.isoformat()
+        sessao.dados["horario_desejado"] = horario.strftime("%H:%M")
+        prompt, opcoes = self._prompt_conflito_prioridade(prof, data_alvo, horario)
+        return self._salvar_e_responder(sessao, agora, texto=prompt, opcoes=opcoes)
+
+    def _estado_conflito_prioridade(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+    ) -> RespostaBot:
+        servico = self.config.obter_servico(sessao.dados["servico_id"])
+        prof = self.config.obter_profissional(sessao.dados["profissional_id"])
+        data_alvo = date.fromisoformat(sessao.dados["data_alvo"])
+        horario = time.fromisoformat(sessao.dados["horario_desejado"])
+
+        prioridade: str | None = None
+        if texto_norm in {"1", "horario", "hora", "mesmo horario"}:
+            prioridade = "horario"
+        elif texto_norm in {"2", "profissional", "mesma profissional"}:
+            prioridade = "profissional"
+
+        if prioridade is None:
+            prompt, opcoes = self._prompt_conflito_prioridade(prof, data_alvo, horario)
+            return self._responder_fora_do_fluxo_ou_erro(
+                sessao,
+                texto_limpo,
+                texto_norm,
+                agora,
+                prompt_atual=prompt,
+                opcoes_atuais=opcoes,
+            )
+
+        self._resetar_contadores_erro(sessao)
+        agendamentos = self.repo.listar_agendamentos_existentes(
+            excluir_codigo=sessao.dados.get("remarcando_codigo")
+        )
+
+        if prioridade == "horario":
+            alternativas = buscar_alternativas_mesmo_horario(
+                config=self.config,
+                servico_id=servico.id,
+                data_alvo=data_alvo,
+                horario=horario,
+                agendamentos=agendamentos,
+                agora=agora,
+                profissional_excluida_id=prof.id,
+            )
+            if alternativas:
+                sessao.estado = "escolhendo_alternativa"
+                sessao.dados["alternativas"] = [
+                    {
+                        "profissional_id": alt.profissional_id,
+                        "inicio": alt.inicio.isoformat(),
+                    }
+                    for alt in alternativas
+                ]
+                prompt, opcoes = self._prompt_alternativas(
+                    alternativas,
+                    cabecalho=(
+                        f"Outras profissionais livres em {_formatar_data_hora(datetime.combine(data_alvo, horario))} "
+                        f"para {servico.nome}:"
+                    ),
+                )
+                return self._salvar_e_responder(sessao, agora, texto=prompt, opcoes=opcoes)
+
+            # Sem outra profissional livre nesse horário — oferece próximos horários reais da original
+            alternativas_prof = buscar_alternativas_mesma_profissional(
+                config=self.config,
+                servico_id=servico.id,
+                profissional_id=prof.id,
+                data_referencia=data_alvo,
+                horario_referencia=horario,
+                agendamentos=agendamentos,
+                agora=agora,
+                limite=5,
+            )
+            if alternativas_prof:
+                sessao.estado = "escolhendo_alternativa"
+                sessao.dados["alternativas"] = [
+                    {
+                        "profissional_id": alt.profissional_id,
+                        "inicio": alt.inicio.isoformat(),
+                    }
+                    for alt in alternativas_prof
+                ]
+                prompt, opcoes = self._prompt_alternativas(
+                    alternativas_prof,
+                    cabecalho=(
+                        f"Não há outra profissional livre em {_formatar_data_hora(datetime.combine(data_alvo, horario))}.\n"
+                        f"Estes são os próximos horários livres com {prof.nome}:"
+                    ),
+                )
+                return self._salvar_e_responder(sessao, agora, texto=prompt, opcoes=opcoes)
+
+            sessao.estado = "escolhendo_dia"
+            prompt, opcoes = self._prompt_dias(servico, prof, agora)
+            sessao.dados["opcoes_dias"] = [op.id for op in opcoes]
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto=(
+                    f"Não encontrei nenhuma profissional livre em {_formatar_data_hora(datetime.combine(data_alvo, horario))}.\n\n"
+                    f"{prompt}"
+                ),
+                opcoes=opcoes,
+            )
+
+        # prioridade == "profissional"
+        alternativas_prof = buscar_alternativas_mesma_profissional(
+            config=self.config,
+            servico_id=servico.id,
+            profissional_id=prof.id,
+            data_referencia=data_alvo,
+            horario_referencia=horario,
+            agendamentos=agendamentos,
+            agora=agora,
+            limite=5,
+        )
+        if alternativas_prof:
+            sessao.estado = "escolhendo_alternativa"
+            sessao.dados["alternativas"] = [
+                {
+                    "profissional_id": alt.profissional_id,
+                    "inicio": alt.inicio.isoformat(),
+                }
+                for alt in alternativas_prof
+            ]
+            prompt, opcoes = self._prompt_alternativas(
+                alternativas_prof,
+                cabecalho=f"Próximos horários livres com {prof.nome} para {servico.nome}:",
+            )
+            return self._salvar_e_responder(sessao, agora, texto=prompt, opcoes=opcoes)
+
+        sessao.estado = "escolhendo_dia"
+        prompt, opcoes = self._prompt_dias(servico, prof, agora)
+        sessao.dados["opcoes_dias"] = [op.id for op in opcoes]
+        return self._salvar_e_responder(
+            sessao,
+            agora,
+            texto=(
+                f"Não encontrei próximos horários livres com {prof.nome} nos próximos dias.\n\n"
+                f"{prompt}"
+            ),
+            opcoes=opcoes,
+        )
+
+    def _estado_escolhendo_alternativa(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+    ) -> RespostaBot:
+        alternativas_raw: list[dict[str, str]] = sessao.dados.get("alternativas", [])
+        servico = self.config.obter_servico(sessao.dados["servico_id"])
+
+        escolhida: dict[str, str] | None = None
+        if texto_norm.isdigit():
+            idx = int(texto_norm)
+            if 1 <= idx <= len(alternativas_raw):
+                escolhida = alternativas_raw[idx - 1]
+
+        if escolhida is None:
+            alternativas_obj = [
+                AlternativaHorario(
+                    profissional_id=item["profissional_id"],
+                    profissional_nome=self.config.obter_profissional(item["profissional_id"]).nome,
+                    servico_id=servico.id,
+                    inicio=datetime.fromisoformat(item["inicio"]),
+                    fim=datetime.fromisoformat(item["inicio"]) + timedelta(minutes=servico.duracao_minutos),
+                )
+                for item in alternativas_raw
+            ]
+            prompt, opcoes = self._prompt_alternativas(
+                alternativas_obj,
+                cabecalho="Alternativas disponíveis:",
+            )
+            return self._responder_fora_do_fluxo_ou_erro(
+                sessao,
+                texto_limpo,
+                texto_norm,
+                agora,
+                prompt_atual=prompt,
+                opcoes_atuais=opcoes,
+            )
+
+        self._resetar_contadores_erro(sessao)
+        prof = self.config.obter_profissional(escolhida["profissional_id"])
+        inicio = datetime.fromisoformat(escolhida["inicio"])
+        sessao.dados["profissional_id"] = prof.id
+        sessao.dados["data_alvo"] = inicio.date().isoformat()
+        sessao.dados["inicio_escolhido"] = inicio.isoformat()
+        sessao.estado = "confirmando"
+
+        prompt, opcoes = self._prompt_confirmacao(
+            servico,
+            prof,
+            inicio,
+            remarcando_codigo=sessao.dados.get("remarcando_codigo"),
+        )
+        return self._salvar_e_responder(sessao, agora, texto=prompt, opcoes=opcoes)
+
+    def _estado_confirmando(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+    ) -> RespostaBot:
+        servico = self.config.obter_servico(sessao.dados["servico_id"])
+        prof = self.config.obter_profissional(sessao.dados["profissional_id"])
+        inicio = datetime.fromisoformat(sessao.dados["inicio_escolhido"])
+        remarcando_codigo: str | None = sessao.dados.get("remarcando_codigo")
+
+        if texto_norm in {"2", "voltar", "nao", "outro", "outro horario"}:
+            self._resetar_contadores_erro(sessao)
+            sessao.estado = "escolhendo_dia"
+            prompt, opcoes = self._prompt_dias(servico, prof, agora)
+            sessao.dados["opcoes_dias"] = [op.id for op in opcoes]
+            return self._salvar_e_responder(sessao, agora, texto=prompt, opcoes=opcoes)
+
+        if texto_norm not in {"1", "sim", "confirmar", "confirmo", "ok"}:
+            prompt, opcoes = self._prompt_confirmacao(
+                servico,
+                prof,
+                inicio,
+                remarcando_codigo=remarcando_codigo,
+            )
+            return self._responder_fora_do_fluxo_ou_erro(
+                sessao,
+                texto_limpo,
+                texto_norm,
+                agora,
+                prompt_atual=prompt,
+                opcoes_atuais=opcoes,
+            )
+
+        # Revalida o slot antes de gravar (determinístico; em remarcação não perde o original)
+        agendamentos = self.repo.listar_agendamentos_existentes(
+            excluir_codigo=remarcando_codigo
+        )
+        if not horario_esta_livre(
+            config=self.config,
+            servico_id=servico.id,
+            profissional_id=prof.id,
+            inicio=inicio,
+            agendamentos=agendamentos,
+            agora=agora,
+        ):
+            sessao.estado = "conflito_prioridade"
+            sessao.dados["data_alvo"] = inicio.date().isoformat()
+            sessao.dados["horario_desejado"] = inicio.strftime("%H:%M")
+            prompt, opcoes = self._prompt_conflito_prioridade(prof, inicio.date(), inicio.time())
+            aviso_remarcacao = (
+                f"Seu agendamento original ({remarcando_codigo}) continua mantido sem alteração.\n"
+                if remarcando_codigo
+                else ""
+            )
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto=f"{aviso_remarcacao}Esse horário acabou de ficar indisponível.\n\n{prompt}",
+                opcoes=opcoes,
+            )
+
+        def montar_msg(codigo: str) -> str:
+            prefixo = (
+                f"[REMARCAÇÃO] Código {codigo} (substitui {remarcando_codigo})"
+                if remarcando_codigo
+                else f"[NOVO AGENDAMENTO] Código {codigo}"
+            )
+            return (
+                f"{prefixo} | Cliente: {sessao.telefone} | "
+                f"{servico.nome} ({servico.duracao_minutos} min) | "
+                f"{prof.nome} | {_formatar_data_hora(inicio)}"
+            )
+
+        if remarcando_codigo:
+            agendamento, notificacao = self.repo.remarcar_agendamento(
+                codigo_antigo=remarcando_codigo,
+                telefone=sessao.telefone,
+                servico_id=servico.id,
+                profissional_id=prof.id,
+                novo_inicio=inicio,
+                duracao_minutos=servico.duracao_minutos,
+                agora=agora,
+                montar_mensagem_notificacao=montar_msg,
+            )
+            titulo = f"Remarcação confirmada! (Substituiu o código {remarcando_codigo})"
+        else:
+            agendamento, notificacao = self.repo.criar_agendamento_com_notificacao(
+                telefone=sessao.telefone,
+                servico_id=servico.id,
+                profissional_id=prof.id,
+                inicio=inicio,
+                duracao_minutos=servico.duracao_minutos,
+                agora=agora,
+                montar_mensagem_notificacao=montar_msg,
+            )
+            titulo = "Agendamento confirmado!"
+
+        sessao.estado = "inicio"
+        sessao.dados = {}
+        texto = (
+            f"{titulo}\n"
+            f"- Código: {agendamento.codigo}\n"
+            f"- Serviço: {_formatar_servico(servico)}\n"
+            f"- Profissional: {prof.nome}\n"
+            f"- Data/Horário: {_formatar_data_hora(agendamento.inicio)}\n\n"
+            "A recepção do salão já foi avisada. "
+            "Se precisar cancelar ou remarcar depois, basta digitar 'cancelar' ou 'remarcar'."
+        )
+        return self._salvar_e_responder(
+            sessao,
+            agora,
+            texto=texto,
+            notificacoes=[notificacao],
+        )
+
+    # --- Fluxo de cancelamento ---
+
+    def _opcoes_agendamentos_cliente(
+        self,
+        agendamentos: list[AgendamentoRegistro],
+    ) -> list[OpcaoResposta]:
+        opcoes: list[OpcaoResposta] = []
+        for idx, ag in enumerate(agendamentos, start=1):
+            srv = self.config.obter_servico(ag.servico_id)
+            prof = self.config.obter_profissional(ag.profissional_id)
+            opcoes.append(
+                OpcaoResposta(
+                    numero=idx,
+                    id=ag.codigo,
+                    label=f"[{ag.codigo}] {srv.nome} com {prof.nome} — {_formatar_data_hora(ag.inicio)}",
+                )
+            )
+        return opcoes
+
+    def _iniciar_cancelamento(
+        self,
+        *,
+        sessao: SessaoConversa,
+        agora: datetime,
+        sessao_expirada: bool = False,
+    ) -> RespostaBot:
+        ativos = self.repo.listar_agendamentos_cliente(
+            sessao.telefone,
+            apenas_confirmados=True,
+            a_partir_de=agora,
+        )
+        if not ativos:
+            sessao.estado = "inicio"
+            sessao.dados = {}
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto=(
+                    "Você não possui agendamentos futuros ativos para cancelar. "
+                    "Envie qualquer mensagem para fazer um novo agendamento."
+                ),
+                sessao_expirada=sessao_expirada,
+            )
+
+        opcoes = self._opcoes_agendamentos_cliente(ativos)
+        sessao.estado = "cancelando_escolhendo"
+        sessao.dados = {
+            "codigos_cancelamento": [ag.codigo for ag in ativos],
+            "erros_consecutivos": 0,
+            "fora_do_fluxo_count": 0,
+        }
+        texto = (
+            "Qual agendamento você deseja cancelar?\n"
+            f"{_formatar_opcoes(opcoes)}\n\n"
+            "Digite o número ou o código do agendamento (ou 'menu' para voltar)."
+        )
+        return self._salvar_e_responder(
+            sessao,
+            agora,
+            texto=texto,
+            opcoes=opcoes,
+            sessao_expirada=sessao_expirada,
+        )
+
+    def _estado_cancelando_escolhendo(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+    ) -> RespostaBot:
+        codigos: list[str] = sessao.dados.get("codigos_cancelamento", [])
+        codigo_escolhido: str | None = None
+
+        if texto_norm.isdigit():
+            idx = int(texto_norm)
+            if 1 <= idx <= len(codigos):
+                codigo_escolhido = codigos[idx - 1]
+        else:
+            for cod in codigos:
+                if texto_norm == cod.lower():
+                    codigo_escolhido = cod
+                    break
+
+        if codigo_escolhido is None:
+            ativos = self.repo.listar_agendamentos_cliente(
+                sessao.telefone,
+                apenas_confirmados=True,
+                a_partir_de=agora,
+            )
+            opcoes = self._opcoes_agendamentos_cliente(ativos)
+            prompt = f"Qual agendamento você deseja cancelar?\n{_formatar_opcoes(opcoes)}"
+            return self._responder_fora_do_fluxo_ou_erro(
+                sessao,
+                texto_limpo,
+                texto_norm,
+                agora,
+                prompt_atual=prompt,
+                opcoes_atuais=opcoes,
+            )
+
+        ag = self.repo.obter_agendamento_por_codigo(codigo_escolhido)
+        if ag is None or ag.status != "confirmado":
+            sessao.estado = "inicio"
+            sessao.dados = {}
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto="Esse agendamento não está mais ativo.",
+            )
+
+        self._resetar_contadores_erro(sessao)
+        limite_horas = self.config.regras.cancelamento_limite_horas
+        if ag.inicio - agora < timedelta(hours=limite_horas):
+            sessao.estado = "cancelando_fora_prazo"
+            sessao.dados["codigo_cancelamento"] = ag.codigo
+            opcoes = [
+                OpcaoResposta(numero=1, id="humano", label="Falar com uma pessoa do salão"),
+                OpcaoResposta(numero=2, id="manter", label="Manter o agendamento e voltar ao menu"),
+            ]
+            texto = (
+                f"O agendamento {ag.codigo} ({_formatar_data_hora(ag.inicio)}) está a menos de "
+                f"{limite_horas}h do horário marcado.\n"
+                f"Pela regra do salão, cancelamentos automáticos são permitidos até {limite_horas}h antes.\n"
+                "Posso te encaminhar para falar com uma pessoa da equipe?\n"
+                f"{_formatar_opcoes(opcoes)}"
+            )
+            return self._salvar_e_responder(sessao, agora, texto=texto, opcoes=opcoes)
+
+        sessao.estado = "cancelando_confirmando"
+        sessao.dados["codigo_cancelamento"] = ag.codigo
+        srv = self.config.obter_servico(ag.servico_id)
+        prof = self.config.obter_profissional(ag.profissional_id)
+        opcoes = [
+            OpcaoResposta(numero=1, id="confirmar_cancelamento", label="Sim, cancelar agendamento"),
+            OpcaoResposta(numero=2, id="manter", label="Não, manter agendamento"),
+        ]
+        texto = (
+            f"Confirma o cancelamento do agendamento {ag.codigo}?\n"
+            f"- Serviço: {srv.nome}\n"
+            f"- Profissional: {prof.nome}\n"
+            f"- Data/Horário: {_formatar_data_hora(ag.inicio)}\n\n"
+            f"{_formatar_opcoes(opcoes)}"
+        )
+        return self._salvar_e_responder(sessao, agora, texto=texto, opcoes=opcoes)
+
+    def _estado_cancelando_confirmando(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+    ) -> RespostaBot:
+        codigo = sessao.dados["codigo_cancelamento"]
+        if texto_norm in {"1", "sim", "confirmar", "confirmo"}:
+            cancelado = self.repo.cancelar_agendamento(codigo, agora)
+            sessao.estado = "inicio"
+            sessao.dados = {}
+            if cancelado is None:
+                return self._salvar_e_responder(
+                    sessao,
+                    agora,
+                    texto="Esse agendamento já havia sido cancelado.",
+                )
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto=(
+                    f"Agendamento {cancelado.codigo} cancelado com sucesso e horário liberado na agenda.\n"
+                    "Quando quiser marcar novamente, é só mandar uma mensagem."
+                ),
+            )
+
+        if texto_norm in {"2", "nao", "manter", "voltar"}:
+            sessao.estado = "inicio"
+            sessao.dados = {}
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto=f"Tudo certo! O agendamento {codigo} foi mantido.",
+            )
+
+        opcoes = [
+            OpcaoResposta(numero=1, id="confirmar_cancelamento", label="Sim, cancelar agendamento"),
+            OpcaoResposta(numero=2, id="manter", label="Não, manter agendamento"),
+        ]
+        return self._responder_fora_do_fluxo_ou_erro(
+            sessao,
+            texto_limpo,
+            texto_norm,
+            agora,
+            prompt_atual=f"Confirma o cancelamento do agendamento {codigo}?\n{_formatar_opcoes(opcoes)}",
+            opcoes_atuais=opcoes,
+        )
+
+    def _estado_cancelando_fora_prazo(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+    ) -> RespostaBot:
+        codigo = sessao.dados.get("codigo_cancelamento", "")
+        if texto_norm in {"1", "sim", "humano", "pessoa"}:
+            return self._executar_handoff(
+                sessao=sessao,
+                motivo="cancelamento_fora_do_prazo",
+                ultima_mensagem=texto_limpo,
+                agora=agora,
+                mensagem_customizada=(
+                    f"Encaminhei seu pedido de cancelamento do agendamento {codigo} para uma pessoa do salão. "
+                    "Alguém da equipe vai te responder em breve."
+                ),
+            )
+
+        if texto_norm in {"2", "nao", "manter", "voltar"}:
+            sessao.estado = "inicio"
+            sessao.dados = {}
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto=f"Tudo bem! Seu agendamento {codigo} continua mantido.",
+            )
+
+        opcoes = [
+            OpcaoResposta(numero=1, id="humano", label="Falar com uma pessoa do salão"),
+            OpcaoResposta(numero=2, id="manter", label="Manter o agendamento e voltar ao menu"),
+        ]
+        return self._responder_fora_do_fluxo_ou_erro(
+            sessao,
+            texto_limpo,
+            texto_norm,
+            agora,
+            prompt_atual=f"Escolha uma opção:\n{_formatar_opcoes(opcoes)}",
+            opcoes_atuais=opcoes,
+        )
+
+    # --- Fluxo de remarcação segura ---
+
+    def _iniciar_remarcacao(
+        self,
+        *,
+        sessao: SessaoConversa,
+        agora: datetime,
+        sessao_expirada: bool = False,
+    ) -> RespostaBot:
+        ativos = self.repo.listar_agendamentos_cliente(
+            sessao.telefone,
+            apenas_confirmados=True,
+            a_partir_de=agora,
+        )
+        if not ativos:
+            sessao.estado = "inicio"
+            sessao.dados = {}
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto=(
+                    "Você não possui agendamentos futuros ativos para remarcar. "
+                    "Envie qualquer mensagem para fazer um novo agendamento."
+                ),
+                sessao_expirada=sessao_expirada,
+            )
+
+        opcoes = self._opcoes_agendamentos_cliente(ativos)
+        sessao.estado = "remarcando_escolhendo"
+        sessao.dados = {
+            "codigos_remarcacao": [ag.codigo for ag in ativos],
+            "erros_consecutivos": 0,
+            "fora_do_fluxo_count": 0,
+        }
+        texto = (
+            "Qual agendamento você deseja remarcar? "
+            "(Seu horário atual só será substituído depois que o novo for confirmado.)\n"
+            f"{_formatar_opcoes(opcoes)}\n\n"
+            "Digite o número ou o código do agendamento."
+        )
+        return self._salvar_e_responder(
+            sessao,
+            agora,
+            texto=texto,
+            opcoes=opcoes,
+            sessao_expirada=sessao_expirada,
+        )
+
+    def _estado_remarcando_escolhendo(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+    ) -> RespostaBot:
+        codigos: list[str] = sessao.dados.get("codigos_remarcacao", [])
+        codigo_escolhido: str | None = None
+
+        if texto_norm.isdigit():
+            idx = int(texto_norm)
+            if 1 <= idx <= len(codigos):
+                codigo_escolhido = codigos[idx - 1]
+        else:
+            for cod in codigos:
+                if texto_norm == cod.lower():
+                    codigo_escolhido = cod
+                    break
+
+        if codigo_escolhido is None:
+            ativos = self.repo.listar_agendamentos_cliente(
+                sessao.telefone,
+                apenas_confirmados=True,
+                a_partir_de=agora,
+            )
+            opcoes = self._opcoes_agendamentos_cliente(ativos)
+            prompt = f"Qual agendamento você deseja remarcar?\n{_formatar_opcoes(opcoes)}"
+            return self._responder_fora_do_fluxo_ou_erro(
+                sessao,
+                texto_limpo,
+                texto_norm,
+                agora,
+                prompt_atual=prompt,
+                opcoes_atuais=opcoes,
+            )
+
+        ag = self.repo.obter_agendamento_por_codigo(codigo_escolhido)
+        if ag is None or ag.status != "confirmado":
+            sessao.estado = "inicio"
+            sessao.dados = {}
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto="Esse agendamento não está mais ativo.",
+            )
+
+        self._resetar_contadores_erro(sessao)
+        servico = self.config.obter_servico(ag.servico_id)
+        prof = self.config.obter_profissional(ag.profissional_id)
+        sessao.dados = {
+            "remarcando_codigo": ag.codigo,
+            "servico_id": servico.id,
+            "profissional_id": prof.id,
+            "erros_consecutivos": 0,
+            "fora_do_fluxo_count": 0,
+        }
+        sessao.estado = "escolhendo_dia"
+        prompt, opcoes_dias = self._prompt_dias(servico, prof, agora)
+        sessao.dados["opcoes_dias"] = [op.id for op in opcoes_dias]
+        return self._salvar_e_responder(
+            sessao,
+            agora,
+            texto=(
+                f"Vamos remarcar o agendamento {ag.codigo} "
+                f"({servico.nome} com {prof.nome}).\n"
+                "Se você desistir no meio, seu horário original continua garantido.\n\n"
+                f"{prompt}"
+            ),
+            opcoes=opcoes_dias,
+        )

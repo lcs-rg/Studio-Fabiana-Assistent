@@ -134,3 +134,25 @@ rotulados e editáveis sem tocar em código.
 pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
+
+## Etapa 2 — Fluxo conversacional e simulador local (offline)
+
+Máquina de estados determinística por telefone persistida em SQLite
+(`salao_bot/repositorio.py` e `salao_bot/conversa.py`), sem dependência da Meta
+e sem LLM. Usa o fuso horário IANA explícito de `salao.yaml` (`America/Sao_Paulo`).
+
+### Rodar o simulador local em terminal
+
+Modo interativo (persiste estado e agenda em `simulador_local.db`, ignorado pelo Git):
+
+```bash
+python scripts/simulador.py
+```
+
+Modo demonstrativo (executa uma conversa simulada completa em memória com
+agendamento direto + conflito resolvido priorizando horário):
+
+```bash
+python scripts/simulador.py --demo
+```
+
