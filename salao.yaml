@@ -82,6 +82,7 @@ profissionais:
     almoco:
       inicio: "12:00"
       fim: "13:00"
+    google_calendar_id: null # opcional (Etapa 7 — ID do calendário Google somente leitura)
 
   - id: prof_b
     nome: "Profissional B — unhas (exemplo)"
@@ -94,6 +95,7 @@ profissionais:
     almoco:
       inicio: "12:30"
       fim: "13:30"
+    google_calendar_id: null # opcional (Etapa 7 — ID do calendário Google somente leitura)
 
   - id: prof_c
     nome: "Profissional C — cabelo e sobrancelha (exemplo)"
@@ -107,3 +109,4 @@ profissionais:
     almoco:
       inicio: "13:00"
       fim: "14:00"
+    google_calendar_id: null # opcional (Etapa 7 — ID do calendário Google somente leitura)

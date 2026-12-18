@@ -96,6 +96,22 @@ class HandoffRegistro(BaseModel):
     criado_em: datetime
 
 
+class OutboxCalendarioItem(BaseModel):
+    """Item da fila/outbox de sincronização com espelho de agenda (Etapa 7)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: int
+    operacao: Literal["criar", "atualizar", "remover"]
+    agendamento_codigo: str
+    payload: dict[str, Any]
+    status: Literal["pendente", "enviado"]
+    tentativas: int
+    ultimo_erro: str | None = None
+    criado_em: datetime
+    atualizado_em: datetime
+
+
 def _normalizar_naive(dt: datetime) -> datetime:
     return dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
 
@@ -218,6 +234,37 @@ class RepositorioSQLite:
                     resposta_json TEXT NOT NULL,
                     processado_em TEXT NOT NULL
                 )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS calendario_eventos (
+                    agendamento_codigo TEXT PRIMARY KEY,
+                    calendar_id TEXT NOT NULL,
+                    google_event_id TEXT NOT NULL,
+                    atualizado_em TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS calendario_outbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    operacao TEXT NOT NULL,
+                    agendamento_codigo TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pendente',
+                    tentativas INTEGER NOT NULL DEFAULT 0,
+                    ultimo_erro TEXT,
+                    criado_em TEXT NOT NULL,
+                    atualizado_em TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_calendario_outbox_status
+                    ON calendario_outbox (status, id)
                 """
             )
 
@@ -872,3 +919,130 @@ class RepositorioSQLite:
                 (handoff_id,),
             )
             return cur.rowcount == 1
+
+    # --- Espelho de agenda (mapeamento + outbox da Etapa 7) ---
+
+    def salvar_evento_calendario(
+        self,
+        *,
+        agendamento_codigo: str,
+        calendar_id: str,
+        google_event_id: str,
+        agora: datetime,
+    ) -> None:
+        ref_agora = _normalizar_naive(agora)
+        with self._transacao_imediata():
+            self._conn.execute(
+                """
+                INSERT INTO calendario_eventos (
+                    agendamento_codigo, calendar_id, google_event_id, atualizado_em
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(agendamento_codigo) DO UPDATE SET
+                    calendar_id = excluded.calendar_id,
+                    google_event_id = excluded.google_event_id,
+                    atualizado_em = excluded.atualizado_em
+                """,
+                (agendamento_codigo, calendar_id, google_event_id, ref_agora.isoformat()),
+            )
+
+    def obter_evento_calendario(self, agendamento_codigo: str) -> tuple[str, str] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT calendar_id, google_event_id
+                FROM calendario_eventos
+                WHERE agendamento_codigo = ?
+                """,
+                (agendamento_codigo,),
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row["calendar_id"]), str(row["google_event_id"])
+
+    def remover_evento_calendario(self, agendamento_codigo: str) -> None:
+        with self._transacao_imediata():
+            self._conn.execute(
+                "DELETE FROM calendario_eventos WHERE agendamento_codigo = ?",
+                (agendamento_codigo,),
+            )
+
+    def enfileirar_outbox_calendario(
+        self,
+        *,
+        operacao: Literal["criar", "atualizar", "remover"],
+        agendamento_codigo: str,
+        payload: dict[str, Any],
+        agora: datetime,
+    ) -> int:
+        ref_agora = _normalizar_naive(agora)
+        with self._transacao_imediata():
+            cur = self._conn.execute(
+                """
+                INSERT INTO calendario_outbox (
+                    operacao, agendamento_codigo, payload_json, status,
+                    tentativas, ultimo_erro, criado_em, atualizado_em
+                ) VALUES (?, ?, ?, 'pendente', 0, NULL, ?, ?)
+                """,
+                (
+                    operacao,
+                    agendamento_codigo,
+                    json.dumps(payload, ensure_ascii=False),
+                    ref_agora.isoformat(),
+                    ref_agora.isoformat(),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def listar_outbox_calendario(
+        self,
+        *,
+        apenas_pendentes: bool = True,
+    ) -> list[OutboxCalendarioItem]:
+        where = "WHERE status = 'pendente'" if apenas_pendentes else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM calendario_outbox {where} ORDER BY id ASC",
+            ).fetchall()
+        return [
+            OutboxCalendarioItem(
+                id=r["id"],
+                operacao=r["operacao"],
+                agendamento_codigo=r["agendamento_codigo"],
+                payload=json.loads(r["payload_json"]),
+                status=r["status"],
+                tentativas=r["tentativas"],
+                ultimo_erro=r["ultimo_erro"],
+                criado_em=datetime.fromisoformat(r["criado_em"]),
+                atualizado_em=datetime.fromisoformat(r["atualizado_em"]),
+            )
+            for r in rows
+        ]
+
+    def marcar_outbox_enviado(self, item_id: int, agora: datetime) -> None:
+        ref_agora = _normalizar_naive(agora)
+        with self._transacao_imediata():
+            self._conn.execute(
+                """
+                UPDATE calendario_outbox
+                SET status = 'enviado',
+                    tentativas = tentativas + 1,
+                    ultimo_erro = NULL,
+                    atualizado_em = ?
+                WHERE id = ?
+                """,
+                (ref_agora.isoformat(), item_id),
+            )
+
+    def registrar_falha_outbox(self, item_id: int, erro: str, agora: datetime) -> None:
+        ref_agora = _normalizar_naive(agora)
+        with self._transacao_imediata():
+            self._conn.execute(
+                """
+                UPDATE calendario_outbox
+                SET tentativas = tentativas + 1,
+                    ultimo_erro = ?,
+                    atualizado_em = ?
+                WHERE id = ?
+                """,
+                (erro[:500], ref_agora.isoformat(), item_id),
+            )

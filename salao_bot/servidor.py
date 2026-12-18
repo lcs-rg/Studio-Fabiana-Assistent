@@ -20,6 +20,10 @@ from typing import Callable
 
 from fastapi import FastAPI
 
+from salao_bot.calendario import (
+    SincronizadorCalendario,
+    criar_sincronizador_calendario_env,
+)
 from salao_bot.config import ConfigSalao, carregar_config_salao
 from salao_bot.conversa import MotorConversa
 from salao_bot.notificacao import NotificadorLogPainel, NotificadorRecepcao
@@ -64,6 +68,7 @@ def criar_app_servidor(
     panel_token: str | None = None,
     cliente_whatsapp: ClienteWhatsApp | None = None,
     notificador: NotificadorRecepcao | None = None,
+    sincronizador_calendario: SincronizadorCalendario | None = None,
     verify_token: str | None = None,
     app_secret: str | None = None,
     relogio: Callable[[], datetime] | None = None,
@@ -101,16 +106,29 @@ def criar_app_servidor(
     else:
         notificador_final = notificador
 
+    sincronizador = (
+        sincronizador_calendario
+        if sincronizador_calendario is not None
+        else criar_sincronizador_calendario_env(cfg, repo)
+    )
+
     app = criar_app_painel(
         config=cfg,
         repositorio=repo,
         panel_token=panel_token,
+        sincronizador_calendario=sincronizador,
     )
     app.title = "Bot de Agendamento do Salão — Servidor (MVP)"
 
-    motor = MotorConversa(cfg, repo, notificador=notificador_final)
+    motor = MotorConversa(
+        cfg,
+        repo,
+        notificador=notificador_final,
+        sincronizador_calendario=sincronizador,
+    )
     app.state.motor = motor
     app.state.cliente_whatsapp = cliente
+    app.state.sincronizador_calendario = sincronizador
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:

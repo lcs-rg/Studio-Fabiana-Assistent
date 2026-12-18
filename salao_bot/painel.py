@@ -409,6 +409,7 @@ def criar_app_painel(
     panel_token: str | None = None,
     caminho_config: str | Path = "salao.yaml",
     caminho_banco: str | Path = "salao_bot.db",
+    sincronizador_calendario: object | None = None,
 ) -> FastAPI:
     """Cria a aplicação FastAPI do painel do dia (Etapa 3)."""
     cfg = config or carregar_config_salao(caminho_config)
@@ -479,6 +480,8 @@ def criar_app_painel(
         ag = repo.cancelar_agendamento(codigo, agora, origem="salao")
         if ag is None:
             raise HTTPException(status_code=404, detail="Agendamento ativo não encontrado.")
+        if sincronizador_calendario is not None:
+            sincronizador_calendario.ao_cancelar(ag, agora=agora)
 
         data_alvo = date.fromisoformat(data) if data else ag.inicio.date()
         return RedirectResponse(

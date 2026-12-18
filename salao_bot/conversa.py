@@ -224,11 +224,13 @@ class MotorConversa:
         *,
         expiracao_sessao_minutos: int = 30,
         notificador: NotificadorRecepcao | None = None,
+        sincronizador_calendario: Any | None = None,
     ) -> None:
         self.config = config
         self.repo = repositorio
         self.expiracao_sessao_minutos = expiracao_sessao_minutos
         self.notificador: NotificadorRecepcao = notificador or NotificadorLogPainel()
+        self.sincronizador_calendario = sincronizador_calendario
 
     def processar_mensagem(
         self,
@@ -1315,6 +1317,13 @@ class MotorConversa:
                 opcoes=opcoes,
             )
 
+        if self.sincronizador_calendario is not None:
+            self.sincronizador_calendario.ao_confirmar(
+                agendamento,
+                codigo_substituido=remarcando_codigo,
+                agora=agora,
+            )
+
         titulo = (
             f"Remarcação confirmada! (Substituiu o código {remarcando_codigo})"
             if remarcando_codigo
@@ -1503,6 +1512,8 @@ class MotorConversa:
                     agora,
                     texto="Esse agendamento já havia sido cancelado.",
                 )
+            if self.sincronizador_calendario is not None:
+                self.sincronizador_calendario.ao_cancelar(cancelado, agora=agora)
             return self._salvar_e_responder(
                 sessao,
                 agora,

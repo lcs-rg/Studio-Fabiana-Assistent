@@ -231,6 +231,21 @@ pendências e próximo passo, e subir no repositório remoto.
   horário-ou-profissional → agendamento; painel + notificação — com plano B
   (simulador/vídeo). Suíte completa verde. README honesto: o que é recorte,
   o que é `[GENÉRICO]`/`[HIPÓTESE]` e o que falta validar com a dona.
+- **Etapa 6 — Servidor único pronto para deploy.** Processo FastAPI único
+  servindo webhook (`/webhook`), painel do dia (`/painel` protegido por
+  `PANEL_TOKEN`) e healthcheck (`/healthz`), com `scripts/rodar_servidor.py`,
+  `Dockerfile` enxuto (usuário não-root, volume `/data` para SQLite) e guia de
+  deploy HTTPS.
+- **Etapa 7 — Espelho no Google Calendar (somente leitura para humanos).**
+  O SQLite continua sendo a **única fonte da verdade** e quem decide
+  disponibilidade; o Google Calendar é apenas vitrine (confirmar cria evento no
+  calendário da profissional, cancelar remove, remarcar atualiza). Interface
+  `EspelhoAgenda` atrás de cliente mockável, credencial Service Account só por
+  variável de ambiente (`GOOGLE_SERVICE_ACCOUNT_JSON` ou
+  `GOOGLE_APPLICATION_CREDENTIALS`), `google_calendar_id` opcional por
+  profissional no `salao.yaml` e fila/outbox no SQLite para retry sem bloquear
+  a confirmação. Sem credencial configurada, espelho desligado e bot funciona
+  igual.
 
 ## 7. Testes mínimos (não é brinquedo)
 

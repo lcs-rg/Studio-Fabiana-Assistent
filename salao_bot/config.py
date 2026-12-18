@@ -81,6 +81,7 @@ class ProfissionalConfig(BaseModel):
     servicos: list[str] = Field(min_length=1)
     folgas: list[DiaSemana] = Field(default_factory=list)
     almoco: IntervaloHorario
+    google_calendar_id: str | None = None
 
     @field_validator("servicos")
     @classmethod
