@@ -1,0 +1,32 @@
+# Bot do salão — Render (Blueprint). Disco persistente exige plano pago;
+# sem disco, o SQLite zera a cada deploy/restart (só serve para demo curta).
+services:
+  - type: web
+    name: studio-fabiana-assistent
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /healthz
+    numInstances: 1
+    disk:
+      name: salao-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: DATABASE_PATH
+        value: /data/salao_bot.db
+      # Segredos: preencher no painel do Render, nunca neste arquivo.
+      - key: WHATSAPP_VERIFY_TOKEN
+        sync: false
+      - key: WHATSAPP_APP_SECRET
+        sync: false
+      - key: WHATSAPP_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: PANEL_TOKEN
+        sync: false
+      - key: RECEPTIONIST_WHATSAPP
+        sync: false
