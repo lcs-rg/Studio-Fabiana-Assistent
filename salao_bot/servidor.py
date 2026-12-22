@@ -29,6 +29,13 @@ from salao_bot.conversa import MotorConversa
 from salao_bot.notificacao import NotificadorLogPainel, NotificadorRecepcao
 from salao_bot.painel import criar_app_painel
 from salao_bot.repositorio import RepositorioSQLite
+from salao_bot.vonage_sandbox import (
+    ClienteVonageSandbox,
+    ClienteVonageSandboxHTTP,
+    NotificadorVonageSandbox,
+    obter_config_vonage_env,
+    registrar_rotas_vonage_sandbox,
+)
 from salao_bot.whatsapp import (
     ClienteWhatsApp,
     ClienteWhatsAppCloudAPI,
@@ -66,7 +73,9 @@ def criar_app_servidor(
     repositorio: RepositorioSQLite | None = None,
     caminho_banco: str | Path | None = None,
     panel_token: str | None = None,
+    canal_whatsapp: str | None = None,
     cliente_whatsapp: ClienteWhatsApp | None = None,
+    cliente_vonage: ClienteVonageSandbox | None = None,
     notificador: NotificadorRecepcao | None = None,
     sincronizador_calendario: SincronizadorCalendario | None = None,
     verify_token: str | None = None,
@@ -75,6 +84,15 @@ def criar_app_servidor(
 ) -> FastAPI:
     """Cria o app FastAPI único com painel do dia, webhook WhatsApp e `/healthz`."""
     cfg = config or carregar_config_salao(caminho_config)
+    canal = (
+        canal_whatsapp
+        if canal_whatsapp is not None
+        else (os.environ.get("CANAL_WHATSAPP") or "meta")
+    ).strip().lower()
+    if canal not in {"meta", "vonage_sandbox"}:
+        raise ValueError(
+            f"CANAL_WHATSAPP inválido: '{canal}'. Use 'meta' ou 'vonage_sandbox'."
+        )
 
     if repositorio is not None:
         repo = repositorio
@@ -84,27 +102,6 @@ def criar_app_servidor(
         if db_str != ":memory:":
             Path(db_str).parent.mkdir(parents=True, exist_ok=True)
         repo = RepositorioSQLite(db_str)
-
-    if verify_token is None or app_secret is None:
-        cfg_webhook = obter_config_webhook_env()
-        verify_token = verify_token or cfg_webhook.verify_token
-        app_secret = app_secret or cfg_webhook.app_secret
-
-    cliente = cliente_whatsapp or ClienteWhatsAppCloudAPI(
-        obter_config_cliente_whatsapp_env()
-    )
-
-    if notificador is None:
-        numero_recep = _resolver_numero_recepcionista_opcional()
-        if numero_recep:
-            notificador_final: NotificadorRecepcao = NotificadorComposto(
-                NotificadorLogPainel(),
-                NotificadorWhatsApp(cliente, numero_recep, ignorar_erro_envio=True),
-            )
-        else:
-            notificador_final = NotificadorLogPainel()
-    else:
-        notificador_final = notificador
 
     sincronizador = (
         sincronizador_calendario
@@ -120,6 +117,71 @@ def criar_app_servidor(
     )
     app.title = "Bot de Agendamento do Salão — Servidor (MVP)"
 
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok", "fuso_horario": cfg.salao.fuso_horario}
+
+    if canal == "vonage_sandbox":
+        cli_vonage = cliente_vonage or ClienteVonageSandboxHTTP(
+            obter_config_vonage_env()
+        )
+        if notificador is None:
+            numero_recep = _resolver_numero_recepcionista_opcional()
+            if numero_recep:
+                notificador_final: NotificadorRecepcao = NotificadorComposto(
+                    NotificadorLogPainel(),
+                    NotificadorVonageSandbox(
+                        cli_vonage,
+                        numero_recep,
+                        ignorar_erro_envio=True,
+                    ),
+                )
+            else:
+                notificador_final = NotificadorLogPainel()
+        else:
+            notificador_final = notificador
+
+        motor = MotorConversa(
+            cfg,
+            repo,
+            notificador=notificador_final,
+            sincronizador_calendario=sincronizador,
+        )
+        app.state.motor = motor
+        app.state.cliente_vonage = cli_vonage
+        app.state.sincronizador_calendario = sincronizador
+        app.state.canal_whatsapp = canal
+
+        registrar_rotas_vonage_sandbox(
+            app,
+            motor=motor,
+            cliente_vonage=cli_vonage,
+            relogio=relogio,
+        )
+        return app
+
+    # Modo padrão: Meta WhatsApp Cloud API (`CANAL_WHATSAPP=meta`)
+    if verify_token is None or app_secret is None:
+        cfg_webhook = obter_config_webhook_env()
+        verify_token = verify_token or cfg_webhook.verify_token
+        app_secret = app_secret or cfg_webhook.app_secret
+
+    cliente = cliente_whatsapp or ClienteWhatsAppCloudAPI(
+        obter_config_cliente_whatsapp_env()
+    )
+
+    if notificador is None:
+        numero_recep = _resolver_numero_recepcionista_opcional()
+        if numero_recep:
+            notificador_final = NotificadorComposto(
+                NotificadorLogPainel(),
+                NotificadorWhatsApp(cliente, numero_recep, ignorar_erro_envio=True),
+            )
+        else:
+            notificador_final = NotificadorLogPainel()
+    else:
+        notificador_final = notificador
+
     motor = MotorConversa(
         cfg,
         repo,
@@ -129,10 +191,7 @@ def criar_app_servidor(
     app.state.motor = motor
     app.state.cliente_whatsapp = cliente
     app.state.sincronizador_calendario = sincronizador
-
-    @app.get("/healthz")
-    def healthz() -> dict[str, str]:
-        return {"status": "ok", "fuso_horario": cfg.salao.fuso_horario}
+    app.state.canal_whatsapp = canal
 
     registrar_rotas_webhook(
         app,
