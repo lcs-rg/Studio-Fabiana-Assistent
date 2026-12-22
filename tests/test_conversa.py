@@ -49,7 +49,7 @@ class FluxoConversaTests(unittest.TestCase):
     def test_caminho_feliz_confirma_e_notifica_recepcao_exatamente_uma_vez(self) -> None:
         r1 = self.motor.processar_mensagem("5511900000001", "oi", agora=AGORA_REF)
         self.assertEqual(r1.estado, "escolhendo_servico")
-        self.assertEqual(len(r1.opcoes), 6)
+        self.assertEqual(len(r1.opcoes), 7)
         self.assertNotIn("R$", r1.texto)  # preco: null -> bot não fala de preço
 
         r2 = self.motor.processar_mensagem("5511900000001", "1", agora=AGORA_REF)
@@ -326,6 +326,36 @@ class FluxoConversaTests(unittest.TestCase):
         agora_salao = agora_no_fuso_salao(self.config)
         self.assertIsNone(agora_salao.tzinfo)
         self.assertEqual(self.config.salao.fuso_horario, "America/Fortaleza")
+
+    def test_menu_inicial_exibe_opcao_atendente_e_servicos_em_1_a_n(self) -> None:
+        r = self.motor.processar_mensagem("5511900000008", "oi", agora=AGORA_REF)
+        n_servicos = len(self.config.servicos)
+        self.assertEqual(len(r.opcoes), n_servicos + 1)
+        for idx, srv in enumerate(self.config.servicos, start=1):
+            self.assertEqual(r.opcoes[idx - 1].numero, idx)
+            self.assertEqual(r.opcoes[idx - 1].id, srv.id)
+        ultima = r.opcoes[-1]
+        self.assertEqual(ultima.numero, n_servicos + 1)
+        self.assertEqual(ultima.id, "humano")
+        self.assertEqual(ultima.label, "Falar com uma atendente")
+        self.assertIn(f"{n_servicos + 1}. Falar com uma atendente", r.texto)
+
+    def test_escolher_opcao_numerada_atendente_gera_handoff(self) -> None:
+        r_menu = self.motor.processar_mensagem("5511900000009", "oi", agora=AGORA_REF)
+        numero_atendente = str(len(self.config.servicos) + 1)
+        self.assertEqual(r_menu.estado, "escolhendo_servico")
+
+        r_handoff = self.motor.processar_mensagem(
+            "5511900000009",
+            numero_atendente,
+            agora=AGORA_REF,
+        )
+        self.assertEqual(r_handoff.estado, "inicio")
+        self.assertIsNotNone(r_handoff.handoff)
+        self.assertEqual(r_handoff.handoff.motivo, "pediu_atendente_menu")
+        handoffs = self.repo.listar_handoffs(apenas_pendentes=True)
+        self.assertEqual(len(handoffs), 1)
+        self.assertEqual(handoffs[0].motivo, "pediu_atendente_menu")
 
 
 if __name__ == "__main__":

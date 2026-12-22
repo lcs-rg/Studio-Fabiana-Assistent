@@ -523,12 +523,20 @@ class MotorConversa:
 
     def _prompt_servicos(self) -> tuple[str, list[OpcaoResposta]]:
         opcoes = self._opcoes_servicos()
+        opcoes_com_atendente = [
+            *opcoes,
+            OpcaoResposta(
+                numero=len(opcoes) + 1,
+                id="humano",
+                label="Falar com uma atendente",
+            ),
+        ]
         texto = (
             "Qual serviço você gostaria de agendar?\n"
-            f"{_formatar_opcoes(opcoes)}\n\n"
+            f"{_formatar_opcoes(opcoes_com_atendente)}\n\n"
             "Digite o número da opção (ou 'cancelar', 'remarcar', 'humano')."
         )
-        return texto, opcoes
+        return texto, opcoes_com_atendente
 
     def _opcoes_profissionais(self, servico_id: str) -> list[OpcaoResposta]:
         profs = self.config.profissionais_do_servico(servico_id)
@@ -734,6 +742,13 @@ class MotorConversa:
 
         if texto_norm.isdigit():
             idx = int(texto_norm)
+            if idx == len(self.config.servicos) + 1:
+                return self._executar_handoff(
+                    sessao=sessao,
+                    motivo="pediu_atendente_menu",
+                    ultima_mensagem=texto_limpo,
+                    agora=agora,
+                )
             if 1 <= idx <= len(self.config.servicos):
                 servico_escolhido = self.config.servicos[idx - 1]
         else:

@@ -41,6 +41,7 @@ _NOMES_DIAS_COMPLETOS = {
 
 _MOTIVOS_HANDOFF_LEGIVEIS = {
     "solicitacao_cliente": "Pediu para falar com uma pessoa",
+    "pediu_atendente_menu": "Escolheu falar com uma atendente no menu",
     "cancelamento_fora_do_prazo": "Cancelamento fora do prazo automático",
     "insistencia_fora_do_fluxo": "Dúvida fora do agendamento automático",
     "nao_entendeu_2x": "Bot não entendeu a resposta 2 vezes",
