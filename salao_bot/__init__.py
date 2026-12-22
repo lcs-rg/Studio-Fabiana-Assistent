@@ -47,11 +47,13 @@ from salao_bot.servidor import criar_app_servidor
 from salao_bot.repositorio import (
     AgendamentoRegistro,
     ConflitoReservaError,
+    ErroConexaoBanco,
     HandoffRegistro,
     NotificacaoRegistro,
     OutboxCalendarioItem,
     RepositorioSQLite,
     SessaoConversa,
+    criar_repositorio,
 )
 from salao_bot.whatsapp import (
     ClienteWhatsApp,
@@ -88,6 +90,7 @@ __all__ = [
     "ConflitoReservaError",
     "CredencialServiceAccount",
     "DiaSemana",
+    "ErroConexaoBanco",
     "EspelhoAgenda",
     "EspelhoGoogleCalendar",
     "EventoAgenda",
@@ -122,6 +125,7 @@ __all__ = [
     "criar_app_painel",
     "criar_app_servidor",
     "criar_app_whatsapp",
+    "criar_repositorio",
     "criar_sincronizador_calendario_env",
     "extrair_mensagens_webhook",
     "horario_esta_livre",

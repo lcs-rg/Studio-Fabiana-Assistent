@@ -1,31 +1,115 @@
-"""Persistência SQLite das Etapas 2 e 3.
+"""Persistência dual SQLite / Postgres (Etapas 2, 3, 7, 11 e 13).
 
-Inclui sessões, agendamentos com trava transacional (`BEGIN IMMEDIATE`),
-idempotência por `message_id`, notificações à recepção e handoffs.
+Usa Postgres (`psycopg` 3) quando `DATABASE_URL` está definida (`postgres://`
+ou `postgresql://`) e SQLite (`DATABASE_PATH`, padrão local/testes) caso
+contrário, mantendo a mesma API pública para sessões, agendamentos com trava
+transacional, idempotência por `message_id`, notificações, handoffs,
+profissionais e outbox do calendário.
 """
 
 from __future__ import annotations
 
 import json
+import logging
+import os
 import secrets
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from salao_bot.config import ConfigSalao
 from salao_bot.disponibilidade import AgendamentoExistente, horario_esta_livre
 
+logger = logging.getLogger(__name__)
+
 _ALFABETO_CODIGO = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
 class ConflitoReservaError(Exception):
     """Levantada quando o slot deixa de estar livre dentro da trava transacional."""
+
+
+class ErroConexaoBanco(RuntimeError):
+    """Levantada quando a conexão configurada via `DATABASE_URL` falha ou é inválida."""
+
+
+def eh_url_postgres(valor: str | None) -> bool:
+    """Retorna True se a string for uma connection string Postgres."""
+    if not valor:
+        return False
+    return valor.strip().lower().startswith(("postgres://", "postgresql://"))
+
+
+def _sanitizar_url_banco(url: str) -> str:
+    """Remove credenciais da URL do banco antes de logar ou expor em erro."""
+    try:
+        partes = urlsplit(url.strip())
+    except ValueError:
+        return "<database-url-invalida>"
+    esquema = partes.scheme or "postgres"
+    host = partes.hostname or "<host>"
+    porta = f":{partes.port}" if partes.port else ""
+    caminho = partes.path or ""
+    prefixo_auth = "***@" if (partes.username or partes.password) else ""
+    return f"{esquema}://{prefixo_auth}{host}{porta}{caminho}"
+
+
+def _conectar_postgres_padrao(database_url: str) -> Any:
+    """Abre conexão Postgres usando psycopg 3 com `dict_row` e `autocommit=True`."""
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+    except ImportError as exc:  # pragma: no cover - psycopg está em requirements.txt
+        raise ErroConexaoBanco(
+            "Driver 'psycopg' não instalado. Instale `psycopg[binary]` para usar DATABASE_URL."
+        ) from exc
+    return psycopg.connect(database_url, autocommit=True, row_factory=dict_row)
+
+
+def criar_repositorio(
+    *,
+    database_url: str | None = None,
+    caminho_banco: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    conector_postgres: Callable[[str], Any] | None = None,
+) -> RepositorioSQLite:
+    """Cria o repositório escolhendo Postgres (`DATABASE_URL`) ou SQLite (`DATABASE_PATH`).
+
+    Se `DATABASE_URL` estiver definida e for inválida ou inacessível, falha alto
+    com `ErroConexaoBanco` e **nunca** cai silenciosamente para SQLite efêmero.
+    """
+    fonte = os.environ if env is None else env
+    url_resolvida = (
+        database_url if database_url is not None else (fonte.get("DATABASE_URL") or "")
+    ).strip()
+
+    if url_resolvida:
+        if not eh_url_postgres(url_resolvida):
+            alvo = _sanitizar_url_banco(url_resolvida)
+            logger.error(
+                "DATABASE_URL inválida (%s). Esperado esquema postgres:// ou postgresql://.",
+                alvo,
+            )
+            raise ErroConexaoBanco(
+                f"DATABASE_URL inválida ({alvo}): use esquema postgres:// ou postgresql://."
+            )
+        return RepositorioSQLite(
+            database_url=url_resolvida,
+            conector_postgres=conector_postgres,
+        )
+
+    db_destino = caminho_banco or fonte.get("DATABASE_PATH") or "simulador_local.db"
+    db_str = str(db_destino)
+    if db_str != ":memory:":
+        Path(db_str).parent.mkdir(parents=True, exist_ok=True)
+    return RepositorioSQLite(db_str)
 
 
 def gerar_codigo_curto(tamanho: int = 6) -> str:
@@ -45,7 +129,7 @@ class SessaoConversa(BaseModel):
 
 
 class AgendamentoRegistro(BaseModel):
-    """Agendamento persistido em SQLite."""
+    """Agendamento persistido no banco (SQLite ou Postgres)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -113,7 +197,7 @@ class OutboxCalendarioItem(BaseModel):
 
 
 class ProfissionalRegistro(BaseModel):
-    """Profissional persistida no SQLite (Etapa 11 — YAML vira semente)."""
+    """Profissional persistida no banco (Etapa 11 — YAML vira semente)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -157,33 +241,115 @@ def _normalizar_naive(dt: datetime) -> datetime:
 
 
 class RepositorioSQLite:
-    """Camada de persistência SQLite com suporte a trava transacional e idempotência."""
+    """Camada de persistência dual (SQLite local ou Postgres via `DATABASE_URL`)."""
 
-    def __init__(self, caminho_banco: str | Path = ":memory:") -> None:
-        self.caminho_banco = str(caminho_banco)
+    def __init__(
+        self,
+        caminho_banco: str | Path = ":memory:",
+        *,
+        database_url: str | None = None,
+        conector_postgres: Callable[[str], Any] | None = None,
+    ) -> None:
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            self.caminho_banco,
-            timeout=30.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA foreign_keys = ON;")
-        self._conn.execute("PRAGMA busy_timeout = 5000;")
-        if self.caminho_banco != ":memory:":
-            self._conn.execute("PRAGMA journal_mode = WAL;")
-        self._criar_tabelas()
+        url_pg = (database_url or "").strip()
+        if not url_pg and isinstance(caminho_banco, str) and eh_url_postgres(caminho_banco):
+            url_pg = caminho_banco.strip()
+
+        if url_pg:
+            if not eh_url_postgres(url_pg):
+                alvo = _sanitizar_url_banco(url_pg)
+                raise ErroConexaoBanco(
+                    f"DATABASE_URL inválida ({alvo}): use esquema postgres:// ou postgresql://."
+                )
+            self.tipo_banco: Literal["sqlite", "postgres"] = "postgres"
+            self.caminho_banco = _sanitizar_url_banco(url_pg)
+            conector = conector_postgres or _conectar_postgres_padrao
+            try:
+                self._conn: Any = conector(url_pg)
+            except ErroConexaoBanco:
+                raise
+            except Exception as exc:
+                logger.error(
+                    "Falha ao conectar no Postgres (%s): %s",
+                    self.caminho_banco,
+                    type(exc).__name__,
+                )
+                raise ErroConexaoBanco(
+                    f"Falha ao conectar no Postgres ({self.caminho_banco}): {type(exc).__name__}"
+                ) from exc
+        else:
+            self.tipo_banco = "sqlite"
+            self.caminho_banco = str(caminho_banco)
+            self._conn = sqlite3.connect(
+                self.caminho_banco,
+                timeout=30.0,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA foreign_keys = ON;")
+            self._conn.execute("PRAGMA busy_timeout = 5000;")
+            if self.caminho_banco != ":memory:":
+                self._conn.execute("PRAGMA journal_mode = WAL;")
+
+        try:
+            self._criar_tabelas()
+        except Exception as exc:
+            if self.tipo_banco == "postgres":
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                logger.error(
+                    "Falha ao inicializar schema no Postgres (%s): %s",
+                    self.caminho_banco,
+                    type(exc).__name__,
+                )
+                raise ErroConexaoBanco(
+                    f"Falha ao inicializar schema no Postgres ({self.caminho_banco}): {type(exc).__name__}"
+                ) from exc
+            raise
 
     def fechar(self) -> None:
         with self._lock:
             self._conn.close()
 
+    def _traduzir_sql(self, sql: str) -> str:
+        if self.tipo_banco == "postgres":
+            return sql.replace("?", "%s")
+        return sql
+
+    def _exec(self, sql: str, params: Any = ()) -> Any:
+        sql_final = self._traduzir_sql(sql)
+        if params:
+            return self._conn.execute(sql_final, params)
+        return self._conn.execute(sql_final)
+
+    def _insert_returning_id(self, sql: str, params: Any = ()) -> int:
+        if self.tipo_banco == "postgres":
+            row = self._exec(f"{sql.rstrip()} RETURNING id", params).fetchone()
+            return int(row["id"])
+        cur = self._exec(sql, params)
+        return int(cur.lastrowid)
+
     @contextmanager
-    def _transacao_imediata(self) -> Iterator[None]:
-        """Abre transação `BEGIN IMMEDIATE`, serializando escritas entre conexões/threads."""
+    def _transacao_imediata(self, chave_trava: str | None = None) -> Iterator[None]:
+        """Abre transação serializada.
+
+        - SQLite: `BEGIN IMMEDIATE` (serializa escritas entre conexões/threads).
+        - Postgres: `BEGIN` + `pg_advisory_xact_lock(hashtext(chave_trava))`
+          quando `chave_trava` é informada, evitando dupla marcação em slots vazios.
+        """
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE;")
+            if self.tipo_banco == "postgres":
+                self._conn.execute("BEGIN;")
+                if chave_trava:
+                    self._conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                        (chave_trava,),
+                    )
+            else:
+                self._conn.execute("BEGIN IMMEDIATE;")
             try:
                 yield
             except Exception:
@@ -193,8 +359,13 @@ class RepositorioSQLite:
                 self._conn.execute("COMMIT;")
 
     def _criar_tabelas(self) -> None:
+        pk_auto = (
+            "SERIAL PRIMARY KEY"
+            if self.tipo_banco == "postgres"
+            else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        )
         with self._transacao_imediata():
-            self._conn.execute(
+            self._exec(
                 """
                 CREATE TABLE IF NOT EXISTS sessoes (
                     telefone TEXT PRIMARY KEY,
@@ -204,10 +375,10 @@ class RepositorioSQLite:
                 )
                 """
             )
-            self._conn.execute(
-                """
+            self._exec(
+                f"""
                 CREATE TABLE IF NOT EXISTS agendamentos (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id {pk_auto},
                     codigo TEXT UNIQUE NOT NULL,
                     telefone TEXT NOT NULL,
                     servico_id TEXT NOT NULL,
@@ -222,29 +393,34 @@ class RepositorioSQLite:
                 """
             )
             # Migração compatível com bancos criados na Etapa 2 sem `cancelado_por`
-            colunas = {
-                row["name"]
-                for row in self._conn.execute("PRAGMA table_info(agendamentos)").fetchall()
-            }
-            if "cancelado_por" not in colunas:
-                self._conn.execute("ALTER TABLE agendamentos ADD COLUMN cancelado_por TEXT")
+            if self.tipo_banco == "postgres":
+                self._exec(
+                    "ALTER TABLE agendamentos ADD COLUMN IF NOT EXISTS cancelado_por TEXT"
+                )
+            else:
+                colunas = {
+                    row["name"]
+                    for row in self._exec("PRAGMA table_info(agendamentos)").fetchall()
+                }
+                if "cancelado_por" not in colunas:
+                    self._exec("ALTER TABLE agendamentos ADD COLUMN cancelado_por TEXT")
 
-            self._conn.execute(
+            self._exec(
                 """
                 CREATE INDEX IF NOT EXISTS idx_agendamentos_prof_status
                     ON agendamentos (profissional_id, status)
                 """
             )
-            self._conn.execute(
+            self._exec(
                 """
                 CREATE INDEX IF NOT EXISTS idx_agendamentos_telefone
                     ON agendamentos (telefone, status)
                 """
             )
-            self._conn.execute(
-                """
+            self._exec(
+                f"""
                 CREATE TABLE IF NOT EXISTS notificacoes_recepcao (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id {pk_auto},
                     agendamento_id INTEGER UNIQUE NOT NULL,
                     codigo TEXT NOT NULL,
                     tipo TEXT NOT NULL,
@@ -254,10 +430,10 @@ class RepositorioSQLite:
                 )
                 """
             )
-            self._conn.execute(
-                """
+            self._exec(
+                f"""
                 CREATE TABLE IF NOT EXISTS handoffs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id {pk_auto},
                     telefone TEXT NOT NULL,
                     motivo TEXT NOT NULL,
                     contexto_json TEXT NOT NULL,
@@ -266,7 +442,7 @@ class RepositorioSQLite:
                 )
                 """
             )
-            self._conn.execute(
+            self._exec(
                 """
                 CREATE TABLE IF NOT EXISTS mensagens_processadas (
                     message_id TEXT PRIMARY KEY,
@@ -276,7 +452,7 @@ class RepositorioSQLite:
                 )
                 """
             )
-            self._conn.execute(
+            self._exec(
                 """
                 CREATE TABLE IF NOT EXISTS calendario_eventos (
                     agendamento_codigo TEXT PRIMARY KEY,
@@ -286,10 +462,10 @@ class RepositorioSQLite:
                 )
                 """
             )
-            self._conn.execute(
-                """
+            self._exec(
+                f"""
                 CREATE TABLE IF NOT EXISTS calendario_outbox (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id {pk_auto},
                     operacao TEXT NOT NULL,
                     agendamento_codigo TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
@@ -301,13 +477,13 @@ class RepositorioSQLite:
                 )
                 """
             )
-            self._conn.execute(
+            self._exec(
                 """
                 CREATE INDEX IF NOT EXISTS idx_calendario_outbox_status
                     ON calendario_outbox (status, id)
                 """
             )
-            self._conn.execute(
+            self._exec(
                 """
                 CREATE TABLE IF NOT EXISTS profissionais (
                     id TEXT PRIMARY KEY,
@@ -329,7 +505,7 @@ class RepositorioSQLite:
                 )
                 """
             )
-            self._conn.execute(
+            self._exec(
                 """
                 CREATE INDEX IF NOT EXISTS idx_profissionais_convite_hash
                     ON profissionais (convite_token_hash)
@@ -339,7 +515,7 @@ class RepositorioSQLite:
     def _gerar_codigo_unico(self) -> str:
         for _ in range(20):
             codigo = gerar_codigo_curto()
-            row = self._conn.execute(
+            row = self._exec(
                 "SELECT 1 FROM agendamentos WHERE codigo = ?",
                 (codigo,),
             ).fetchone()
@@ -352,7 +528,7 @@ class RepositorioSQLite:
     def obter_mensagem_processada(self, message_id: str) -> dict[str, Any] | None:
         """Retorna payload da resposta anterior se `message_id` já tiver sido processado."""
         with self._lock:
-            row = self._conn.execute(
+            row = self._exec(
                 "SELECT resposta_json FROM mensagens_processadas WHERE message_id = ?",
                 (message_id,),
             ).fetchone()
@@ -371,11 +547,12 @@ class RepositorioSQLite:
         """Registra `message_id` de forma idempotente; retorna False se já existia."""
         ref_agora = _normalizar_naive(agora)
         with self._transacao_imediata():
-            cur = self._conn.execute(
+            cur = self._exec(
                 """
-                INSERT OR IGNORE INTO mensagens_processadas (
+                INSERT INTO mensagens_processadas (
                     message_id, telefone, resposta_json, processado_em
                 ) VALUES (?, ?, ?, ?)
+                ON CONFLICT (message_id) DO NOTHING
                 """,
                 (
                     message_id,
@@ -397,7 +574,7 @@ class RepositorioSQLite:
         """Carrega sessão do telefone; se expirada, reinicia limpa e retorna `expirou=True`."""
         ref_agora = _normalizar_naive(agora)
         with self._lock:
-            row = self._conn.execute(
+            row = self._exec(
                 "SELECT telefone, estado, dados_json, atualizado_em FROM sessoes WHERE telefone = ?",
                 (telefone,),
             ).fetchone()
@@ -436,7 +613,7 @@ class RepositorioSQLite:
         ref_agora = _normalizar_naive(agora)
         sessao.atualizado_em = ref_agora
         with self._transacao_imediata():
-            self._conn.execute(
+            self._exec(
                 """
                 INSERT INTO sessoes (telefone, estado, dados_json, atualizado_em)
                 VALUES (?, ?, ?, ?)
@@ -467,7 +644,7 @@ class RepositorioSQLite:
     # --- Agendamentos ---
 
     @staticmethod
-    def _row_para_agendamento(row: sqlite3.Row) -> AgendamentoRegistro:
+    def _row_para_agendamento(row: Any) -> AgendamentoRegistro:
         return AgendamentoRegistro(
             id=row["id"],
             codigo=row["codigo"],
@@ -502,7 +679,7 @@ class RepositorioSQLite:
 
         where = f"WHERE {' AND '.join(clausulas)}" if clausulas else ""
         with self._lock:
-            rows = self._conn.execute(
+            rows = self._exec(
                 f"SELECT * FROM agendamentos {where} ORDER BY inicio ASC, id ASC",
                 params,
             ).fetchall()
@@ -521,7 +698,7 @@ class RepositorioSQLite:
         if apenas_confirmados:
             clausulas.append("status = 'confirmado'")
         with self._lock:
-            rows = self._conn.execute(
+            rows = self._exec(
                 f"SELECT * FROM agendamentos WHERE {' AND '.join(clausulas)} ORDER BY inicio ASC, id ASC",
                 params,
             ).fetchall()
@@ -555,7 +732,7 @@ class RepositorioSQLite:
             params.append(_normalizar_naive(a_partir_de).isoformat())
 
         with self._lock:
-            rows = self._conn.execute(
+            rows = self._exec(
                 f"SELECT * FROM agendamentos WHERE {' AND '.join(clausulas)} ORDER BY inicio ASC",
                 params,
             ).fetchall()
@@ -563,7 +740,7 @@ class RepositorioSQLite:
 
     def obter_agendamento_por_codigo(self, codigo: str) -> AgendamentoRegistro | None:
         with self._lock:
-            row = self._conn.execute(
+            row = self._exec(
                 "SELECT * FROM agendamentos WHERE UPPER(codigo) = UPPER(?)",
                 (codigo.strip(),),
             ).fetchone()
@@ -582,8 +759,10 @@ class RepositorioSQLite:
         montar_mensagem_notificacao: Callable[[str], str],
         codigo_antigo: str | None = None,
     ) -> tuple[AgendamentoRegistro, NotificacaoRegistro]:
-        """Reserva transacional com trava `BEGIN IMMEDIATE`.
+        """Reserva transacional com trava contra dupla marcação.
 
+        No SQLite usa `BEGIN IMMEDIATE`; no Postgres usa advisory lock
+        transacional (`pg_advisory_xact_lock`) por `profissional_id`.
         Revalida o slot (profissional, início, duração, respiro, expediente,
         almoço e agendamentos confirmados atuais) dentro da trava de escrita
         antes de gravar. Se outro atendimento ocupou o slot simultaneamente,
@@ -595,10 +774,10 @@ class RepositorioSQLite:
             "remarcacao" if codigo_antigo else "novo_agendamento"
         )
 
-        with self._transacao_imediata():
+        with self._transacao_imediata(chave_trava=f"reserva:{profissional_id}"):
             antigo_id: int | None = None
             if codigo_antigo is not None:
-                row_antigo = self._conn.execute(
+                row_antigo = self._exec(
                     "SELECT id, status FROM agendamentos WHERE UPPER(codigo) = UPPER(?)",
                     (codigo_antigo.strip(),),
                 ).fetchone()
@@ -613,7 +792,7 @@ class RepositorioSQLite:
                 clausulas.append("UPPER(codigo) != UPPER(?)")
                 params.append(codigo_antigo.strip())
 
-            rows_atuais = self._conn.execute(
+            rows_atuais = self._exec(
                 f"SELECT * FROM agendamentos WHERE {' AND '.join(clausulas)}",
                 params,
             ).fetchall()
@@ -632,7 +811,7 @@ class RepositorioSQLite:
                 )
 
             if antigo_id is not None:
-                self._conn.execute(
+                self._exec(
                     """
                     UPDATE agendamentos
                     SET status = 'cancelado', cancelado_em = ?, cancelado_por = 'remarcacao'
@@ -644,7 +823,7 @@ class RepositorioSQLite:
             codigo = self._gerar_codigo_unico()
             mensagem = montar_mensagem_notificacao(codigo)
 
-            cur_ag = self._conn.execute(
+            ag_id = self._insert_returning_id(
                 """
                 INSERT INTO agendamentos (
                     codigo, telefone, servico_id, profissional_id,
@@ -661,9 +840,8 @@ class RepositorioSQLite:
                     ref_agora.isoformat(),
                 ),
             )
-            ag_id = int(cur_ag.lastrowid)
 
-            cur_not = self._conn.execute(
+            not_id = self._insert_returning_id(
                 """
                 INSERT INTO notificacoes_recepcao (
                     agendamento_id, codigo, tipo, mensagem, criado_em
@@ -677,7 +855,6 @@ class RepositorioSQLite:
                     ref_agora.isoformat(),
                 ),
             )
-            not_id = int(cur_not.lastrowid)
 
         agendamento = AgendamentoRegistro(
             id=ag_id,
@@ -718,10 +895,10 @@ class RepositorioSQLite:
         ref_agora = _normalizar_naive(agora)
         inicio_naive = _normalizar_naive(inicio)
 
-        with self._transacao_imediata():
+        with self._transacao_imediata(chave_trava=f"reserva:{profissional_id}"):
             codigo = self._gerar_codigo_unico()
             mensagem = montar_mensagem_notificacao(codigo)
-            cur_ag = self._conn.execute(
+            ag_id = self._insert_returning_id(
                 """
                 INSERT INTO agendamentos (
                     codigo, telefone, servico_id, profissional_id,
@@ -738,9 +915,8 @@ class RepositorioSQLite:
                     ref_agora.isoformat(),
                 ),
             )
-            ag_id = int(cur_ag.lastrowid)
 
-            cur_not = self._conn.execute(
+            not_id = self._insert_returning_id(
                 """
                 INSERT INTO notificacoes_recepcao (
                     agendamento_id, codigo, tipo, mensagem, criado_em
@@ -754,7 +930,6 @@ class RepositorioSQLite:
                     ref_agora.isoformat(),
                 ),
             )
-            not_id = int(cur_not.lastrowid)
 
         agendamento = AgendamentoRegistro(
             id=ag_id,
@@ -789,14 +964,14 @@ class RepositorioSQLite:
         """Cancela um agendamento confirmado, liberando o slot na agenda."""
         ref_agora = _normalizar_naive(agora)
         with self._transacao_imediata():
-            row = self._conn.execute(
+            row = self._exec(
                 "SELECT * FROM agendamentos WHERE UPPER(codigo) = UPPER(?)",
                 (codigo.strip(),),
             ).fetchone()
             if row is None or row["status"] != "confirmado":
                 return None
 
-            self._conn.execute(
+            self._exec(
                 """
                 UPDATE agendamentos
                 SET status = 'cancelado', cancelado_em = ?, cancelado_por = ?
@@ -804,7 +979,7 @@ class RepositorioSQLite:
                 """,
                 (ref_agora.isoformat(), origem, row["id"]),
             )
-            atualizado = self._conn.execute(
+            atualizado = self._exec(
                 "SELECT * FROM agendamentos WHERE id = ?",
                 (row["id"],),
             ).fetchone()
@@ -826,8 +1001,8 @@ class RepositorioSQLite:
         ref_agora = _normalizar_naive(agora)
         inicio_naive = _normalizar_naive(novo_inicio)
 
-        with self._transacao_imediata():
-            row_antigo = self._conn.execute(
+        with self._transacao_imediata(chave_trava=f"reserva:{profissional_id}"):
+            row_antigo = self._exec(
                 "SELECT id, status FROM agendamentos WHERE UPPER(codigo) = UPPER(?)",
                 (codigo_antigo.strip(),),
             ).fetchone()
@@ -837,7 +1012,7 @@ class RepositorioSQLite:
             novo_codigo = self._gerar_codigo_unico()
             mensagem = montar_mensagem_notificacao(novo_codigo)
 
-            self._conn.execute(
+            self._exec(
                 """
                 UPDATE agendamentos
                 SET status = 'cancelado', cancelado_em = ?, cancelado_por = 'remarcacao'
@@ -845,7 +1020,7 @@ class RepositorioSQLite:
                 """,
                 (ref_agora.isoformat(), row_antigo["id"]),
             )
-            cur_ag = self._conn.execute(
+            ag_id = self._insert_returning_id(
                 """
                 INSERT INTO agendamentos (
                     codigo, telefone, servico_id, profissional_id,
@@ -862,9 +1037,8 @@ class RepositorioSQLite:
                     ref_agora.isoformat(),
                 ),
             )
-            ag_id = int(cur_ag.lastrowid)
 
-            cur_not = self._conn.execute(
+            not_id = self._insert_returning_id(
                 """
                 INSERT INTO notificacoes_recepcao (
                     agendamento_id, codigo, tipo, mensagem, criado_em
@@ -877,7 +1051,6 @@ class RepositorioSQLite:
                     ref_agora.isoformat(),
                 ),
             )
-            not_id = int(cur_not.lastrowid)
 
         novo_ag = AgendamentoRegistro(
             id=ag_id,
@@ -913,7 +1086,7 @@ class RepositorioSQLite:
         else:
             sql = "SELECT * FROM notificacoes_recepcao ORDER BY id ASC"
         with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
+            rows = self._exec(sql, params).fetchall()
         return [
             NotificacaoRegistro(
                 id=r["id"],
@@ -938,7 +1111,7 @@ class RepositorioSQLite:
     ) -> HandoffRegistro:
         ref_agora = _normalizar_naive(agora)
         with self._transacao_imediata():
-            cur = self._conn.execute(
+            handoff_id = self._insert_returning_id(
                 """
                 INSERT INTO handoffs (telefone, motivo, contexto_json, status, criado_em)
                 VALUES (?, ?, ?, 'pendente', ?)
@@ -950,7 +1123,6 @@ class RepositorioSQLite:
                     ref_agora.isoformat(),
                 ),
             )
-            handoff_id = int(cur.lastrowid)
 
         return HandoffRegistro(
             id=handoff_id,
@@ -964,7 +1136,7 @@ class RepositorioSQLite:
     def listar_handoffs(self, *, apenas_pendentes: bool = True) -> list[HandoffRegistro]:
         where = "WHERE status = 'pendente'" if apenas_pendentes else ""
         with self._lock:
-            rows = self._conn.execute(
+            rows = self._exec(
                 f"SELECT * FROM handoffs {where} ORDER BY id DESC",
             ).fetchall()
         return [
@@ -982,7 +1154,7 @@ class RepositorioSQLite:
     def resolver_handoff(self, handoff_id: int) -> bool:
         """Marca um pedido de atendimento humano como resolvido pelo painel."""
         with self._transacao_imediata():
-            cur = self._conn.execute(
+            cur = self._exec(
                 "UPDATE handoffs SET status = 'resolvido' WHERE id = ? AND status = 'pendente'",
                 (handoff_id,),
             )
@@ -1000,7 +1172,7 @@ class RepositorioSQLite:
     ) -> None:
         ref_agora = _normalizar_naive(agora)
         with self._transacao_imediata():
-            self._conn.execute(
+            self._exec(
                 """
                 INSERT INTO calendario_eventos (
                     agendamento_codigo, calendar_id, google_event_id, atualizado_em
@@ -1015,7 +1187,7 @@ class RepositorioSQLite:
 
     def obter_evento_calendario(self, agendamento_codigo: str) -> tuple[str, str] | None:
         with self._lock:
-            row = self._conn.execute(
+            row = self._exec(
                 """
                 SELECT calendar_id, google_event_id
                 FROM calendario_eventos
@@ -1029,7 +1201,7 @@ class RepositorioSQLite:
 
     def remover_evento_calendario(self, agendamento_codigo: str) -> None:
         with self._transacao_imediata():
-            self._conn.execute(
+            self._exec(
                 "DELETE FROM calendario_eventos WHERE agendamento_codigo = ?",
                 (agendamento_codigo,),
             )
@@ -1044,7 +1216,7 @@ class RepositorioSQLite:
     ) -> int:
         ref_agora = _normalizar_naive(agora)
         with self._transacao_imediata():
-            cur = self._conn.execute(
+            return self._insert_returning_id(
                 """
                 INSERT INTO calendario_outbox (
                     operacao, agendamento_codigo, payload_json, status,
@@ -1059,7 +1231,6 @@ class RepositorioSQLite:
                     ref_agora.isoformat(),
                 ),
             )
-            return int(cur.lastrowid)
 
     def listar_outbox_calendario(
         self,
@@ -1068,7 +1239,7 @@ class RepositorioSQLite:
     ) -> list[OutboxCalendarioItem]:
         where = "WHERE status = 'pendente'" if apenas_pendentes else ""
         with self._lock:
-            rows = self._conn.execute(
+            rows = self._exec(
                 f"SELECT * FROM calendario_outbox {where} ORDER BY id ASC",
             ).fetchall()
         return [
@@ -1089,7 +1260,7 @@ class RepositorioSQLite:
     def marcar_outbox_enviado(self, item_id: int, agora: datetime) -> None:
         ref_agora = _normalizar_naive(agora)
         with self._transacao_imediata():
-            self._conn.execute(
+            self._exec(
                 """
                 UPDATE calendario_outbox
                 SET status = 'enviado',
@@ -1104,7 +1275,7 @@ class RepositorioSQLite:
     def registrar_falha_outbox(self, item_id: int, erro: str, agora: datetime) -> None:
         ref_agora = _normalizar_naive(agora)
         with self._transacao_imediata():
-            self._conn.execute(
+            self._exec(
                 """
                 UPDATE calendario_outbox
                 SET tentativas = tentativas + 1,
@@ -1118,7 +1289,7 @@ class RepositorioSQLite:
     # --- Profissionais no banco (Etapa 11 — YAML vira semente) ---
 
     @staticmethod
-    def _row_para_profissional(r: sqlite3.Row) -> ProfissionalRegistro:
+    def _row_para_profissional(r: Any) -> ProfissionalRegistro:
         return ProfissionalRegistro(
             id=str(r["id"]),
             nome=str(r["nome"]),
@@ -1154,13 +1325,14 @@ class RepositorioSQLite:
     ) -> int:
         """Na primeira subida (tabela vazia), semeia as profissionais do `salao.yaml`."""
         ref_agora = _normalizar_naive(agora or datetime.now())
-        with self._transacao_imediata():
-            row = self._conn.execute("SELECT COUNT(*) AS total FROM profissionais").fetchone()
+        with self._transacao_imediata(chave_trava="seed:profissionais"):
+            row = self._exec("SELECT COUNT(*) AS total FROM profissionais").fetchone()
             if int(row["total"]) > 0:
                 return 0
             inseridas = 0
-            for prof in config.profissionais:
-                self._conn.execute(
+            for idx, prof in enumerate(config.profissionais):
+                ts = (ref_agora + timedelta(microseconds=idx)).isoformat()
+                cur = self._exec(
                     """
                     INSERT INTO profissionais (
                         id, nome, servicos_json, folgas_json,
@@ -1169,6 +1341,7 @@ class RepositorioSQLite:
                         conexao_quebrada, convite_token_hash, convite_expira_em,
                         convite_usado_em, criado_em, atualizado_em
                     ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, ?, NULL, 0, NULL, NULL, NULL, ?, ?)
+                    ON CONFLICT (id) DO NOTHING
                     """,
                     (
                         prof.id,
@@ -1178,11 +1351,12 @@ class RepositorioSQLite:
                         prof.almoco.inicio.strftime("%H:%M"),
                         prof.almoco.fim.strftime("%H:%M"),
                         prof.google_calendar_id,
-                        ref_agora.isoformat(),
-                        ref_agora.isoformat(),
+                        ts,
+                        ts,
                     ),
                 )
-                inseridas += 1
+                if cur.rowcount == 1:
+                    inseridas += 1
             return inseridas
 
     def listar_profissionais(
@@ -1192,14 +1366,14 @@ class RepositorioSQLite:
     ) -> list[ProfissionalRegistro]:
         where = "WHERE ativa = 1" if apenas_ativas else ""
         with self._lock:
-            rows = self._conn.execute(
-                f"SELECT * FROM profissionais {where} ORDER BY rowid ASC",
+            rows = self._exec(
+                f"SELECT * FROM profissionais {where} ORDER BY criado_em ASC, id ASC",
             ).fetchall()
         return [self._row_para_profissional(r) for r in rows]
 
     def obter_profissional(self, profissional_id: str) -> ProfissionalRegistro | None:
         with self._lock:
-            row = self._conn.execute(
+            row = self._exec(
                 "SELECT * FROM profissionais WHERE id = ?",
                 (profissional_id,),
             ).fetchone()
@@ -1218,7 +1392,7 @@ class RepositorioSQLite:
     ) -> ProfissionalRegistro:
         ref_agora = _normalizar_naive(agora)
         with self._transacao_imediata():
-            self._conn.execute(
+            self._exec(
                 """
                 INSERT INTO profissionais (
                     id, nome, servicos_json, folgas_json,
@@ -1239,7 +1413,7 @@ class RepositorioSQLite:
                     ref_agora.isoformat(),
                 ),
             )
-            row = self._conn.execute(
+            row = self._exec(
                 "SELECT * FROM profissionais WHERE id = ?",
                 (profissional_id,),
             ).fetchone()
@@ -1258,7 +1432,7 @@ class RepositorioSQLite:
     ) -> ProfissionalRegistro | None:
         ref_agora = _normalizar_naive(agora)
         with self._transacao_imediata():
-            cur = self._conn.execute(
+            cur = self._exec(
                 """
                 UPDATE profissionais
                 SET nome = ?,
@@ -1281,7 +1455,7 @@ class RepositorioSQLite:
             )
             if cur.rowcount == 0:
                 return None
-            row = self._conn.execute(
+            row = self._exec(
                 "SELECT * FROM profissionais WHERE id = ?",
                 (profissional_id,),
             ).fetchone()
@@ -1295,7 +1469,7 @@ class RepositorioSQLite:
         """Desativa a profissional e revoga acesso/tokens Google armazenados."""
         ref_agora = _normalizar_naive(agora)
         with self._transacao_imediata():
-            cur = self._conn.execute(
+            cur = self._exec(
                 """
                 UPDATE profissionais
                 SET ativa = 0,
@@ -1312,7 +1486,7 @@ class RepositorioSQLite:
             )
             if cur.rowcount == 0:
                 return None
-            row = self._conn.execute(
+            row = self._exec(
                 "SELECT * FROM profissionais WHERE id = ?",
                 (profissional_id,),
             ).fetchone()
@@ -1325,7 +1499,7 @@ class RepositorioSQLite:
     ) -> ProfissionalRegistro | None:
         ref_agora = _normalizar_naive(agora)
         with self._transacao_imediata():
-            cur = self._conn.execute(
+            cur = self._exec(
                 """
                 UPDATE profissionais
                 SET ativa = 1,
@@ -1336,7 +1510,7 @@ class RepositorioSQLite:
             )
             if cur.rowcount == 0:
                 return None
-            row = self._conn.execute(
+            row = self._exec(
                 "SELECT * FROM profissionais WHERE id = ?",
                 (profissional_id,),
             ).fetchone()
@@ -1353,7 +1527,7 @@ class RepositorioSQLite:
         ref_agora = _normalizar_naive(agora)
         ref_expira = _normalizar_naive(expira_em)
         with self._transacao_imediata():
-            cur = self._conn.execute(
+            cur = self._exec(
                 """
                 UPDATE profissionais
                 SET convite_token_hash = ?,
@@ -1371,7 +1545,7 @@ class RepositorioSQLite:
         token_hash: str,
     ) -> ProfissionalRegistro | None:
         with self._lock:
-            row = self._conn.execute(
+            row = self._exec(
                 "SELECT * FROM profissionais WHERE convite_token_hash = ?",
                 (token_hash,),
             ).fetchone()
@@ -1388,7 +1562,7 @@ class RepositorioSQLite:
     ) -> ProfissionalRegistro | None:
         ref_agora = _normalizar_naive(agora)
         with self._transacao_imediata():
-            cur = self._conn.execute(
+            cur = self._exec(
                 """
                 UPDATE profissionais
                 SET google_email = ?,
@@ -1410,7 +1584,7 @@ class RepositorioSQLite:
             )
             if cur.rowcount == 0:
                 return None
-            row = self._conn.execute(
+            row = self._exec(
                 "SELECT * FROM profissionais WHERE id = ?",
                 (profissional_id,),
             ).fetchone()
@@ -1423,7 +1597,7 @@ class RepositorioSQLite:
     ) -> None:
         ref_agora = _normalizar_naive(agora)
         with self._transacao_imediata():
-            self._conn.execute(
+            self._exec(
                 """
                 UPDATE profissionais
                 SET conexao_quebrada = 1,

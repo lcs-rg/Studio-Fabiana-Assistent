@@ -28,7 +28,7 @@ from salao_bot.config import ConfigSalao, carregar_config_salao
 from salao_bot.conversa import MotorConversa
 from salao_bot.notificacao import NotificadorLogPainel, NotificadorRecepcao
 from salao_bot.painel import criar_app_painel
-from salao_bot.repositorio import RepositorioSQLite
+from salao_bot.repositorio import RepositorioSQLite, criar_repositorio
 from salao_bot.vonage_sandbox import (
     ClienteVonageSandbox,
     ClienteVonageSandboxHTTP,
@@ -72,6 +72,7 @@ def criar_app_servidor(
     caminho_config: str | Path = "salao.yaml",
     repositorio: RepositorioSQLite | None = None,
     caminho_banco: str | Path | None = None,
+    database_url: str | None = None,
     panel_token: str | None = None,
     canal_whatsapp: str | None = None,
     cliente_whatsapp: ClienteWhatsApp | None = None,
@@ -97,11 +98,10 @@ def criar_app_servidor(
     if repositorio is not None:
         repo = repositorio
     else:
-        db_destino = caminho_banco or os.environ.get("DATABASE_PATH") or "simulador_local.db"
-        db_str = str(db_destino)
-        if db_str != ":memory:":
-            Path(db_str).parent.mkdir(parents=True, exist_ok=True)
-        repo = RepositorioSQLite(db_str)
+        repo = criar_repositorio(
+            database_url=database_url,
+            caminho_banco=caminho_banco,
+        )
 
     sincronizador = (
         sincronizador_calendario
@@ -119,7 +119,11 @@ def criar_app_servidor(
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
-        return {"status": "ok", "fuso_horario": cfg.salao.fuso_horario}
+        return {
+            "status": "ok",
+            "fuso_horario": cfg.salao.fuso_horario,
+            "banco": repo.tipo_banco,
+        }
 
     if canal == "vonage_sandbox":
         cli_vonage = cliente_vonage or ClienteVonageSandboxHTTP(

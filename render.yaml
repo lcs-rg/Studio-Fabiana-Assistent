@@ -1,6 +1,7 @@
-# Bot do salão — Render (Blueprint) no plano gratuito para demo com Vonage Sandbox.
-# Sem disco persistente no plano free: o SQLite em /data/salao_bot.db é efêmero
-# entre restarts/deploys (aceito para demo curta).
+# Bot do salão — Render (Blueprint) no plano gratuito.
+# Defina DATABASE_URL (Postgres externo, ex.: Neon free) no painel do Render
+# para persistir agendamentos, profissionais e tokens entre deploys/restarts.
+# Sem DATABASE_URL, cai no SQLite em DATABASE_PATH (efêmero no plano free).
 services:
   - type: web
     name: studio-fabiana-assistent
@@ -19,6 +20,8 @@ services:
       - key: VONAGE_SANDBOX_NUMBER
         value: "14157386102"
       # Segredos: preencher no painel do Render, nunca neste arquivo.
+      - key: DATABASE_URL
+        sync: false
       - key: VONAGE_API_KEY
         sync: false
       - key: VONAGE_API_SECRET

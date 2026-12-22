@@ -88,7 +88,7 @@ class Etapa6ServidorUnicoTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(
             resp.json(),
-            {"status": "ok", "fuso_horario": "America/Fortaleza"},
+            {"status": "ok", "fuso_horario": "America/Fortaleza", "banco": "sqlite"},
         )
 
     def test_painel_sem_token_ou_token_invalido_retorna_401_e_com_token_200(self) -> None:
