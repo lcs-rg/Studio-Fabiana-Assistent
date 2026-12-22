@@ -30,6 +30,7 @@ from salao_bot.google_oauth import (
     hash_token_convite,
 )
 from salao_bot.repositorio import ProfissionalRegistro, RepositorioSQLite
+from salao_bot.ui_tema import avatar_profissional, renderizar_pagina_autenticacao
 
 CONVITE_VALIDADE_DIAS = 7
 
@@ -55,68 +56,8 @@ def _eh_https(request: Request, config_oauth: ConfigGoogleOAuth | None) -> bool:
     return proto == "https"
 
 
-def _pagina_simples_html(titulo: str, corpo_html: str) -> str:
-    return f"""<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{html.escape(titulo)}</title>
-  <style>
-    body {{
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: #f6f4f0;
-      color: #1f1f1f;
-      margin: 0;
-      padding: 24px 16px;
-    }}
-    .card {{
-      max-width: 480px;
-      margin: 32px auto;
-      background: #fff;
-      border-radius: 16px;
-      padding: 28px 24px;
-      box-shadow: 0 2px 12px rgba(0, 0, 0, 0.06);
-    }}
-    h1 {{ font-size: 1.35rem; margin: 0 0 12px; }}
-    p {{ font-size: 1rem; line-height: 1.5; color: #444; margin: 0 0 16px; }}
-    .btn-google {{
-      display: inline-block;
-      width: 100%;
-      box-sizing: border-box;
-      text-align: center;
-      padding: 14px 18px;
-      border-radius: 10px;
-      background: #1a73e8;
-      color: #fff;
-      text-decoration: none;
-      font-weight: 600;
-      font-size: 1rem;
-    }}
-    .aviso {{
-      background: #fff3cd;
-      color: #664d03;
-      padding: 12px 14px;
-      border-radius: 10px;
-      font-size: 0.95rem;
-      margin-bottom: 16px;
-    }}
-    .ok {{
-      background: #e7f6ec;
-      color: #14532d;
-      padding: 12px 14px;
-      border-radius: 10px;
-      font-size: 0.95rem;
-      margin-bottom: 16px;
-    }}
-  </style>
-</head>
-<body>
-  <main class="card">
-    {corpo_html}
-  </main>
-</body>
-</html>"""
+def _pagina_simples_html(titulo: str, corpo_html: str, *, eyebrow: str = "STUDIO FABIANA ROCHA") -> str:
+    return renderizar_pagina_autenticacao(titulo, eyebrow, corpo_html)
 
 
 def verificar_acesso_gerente(
@@ -173,71 +114,90 @@ def renderizar_secao_equipe_html(
 
     linhas_prof: list[str] = []
     for p in profissionais:
+        av = avatar_profissional(p.id, p.nome)
+        estilo_av = (
+            f"--av-bg-light:{av['bg_light']};--av-fg-light:{av['fg_light']};"
+            f"--av-bg-dark:{av['bg_dark']};--av-fg-dark:{av['fg_dark']};"
+        )
         if not p.ativa:
-            badge_status = "Desativada"
+            pill_status = '<span class="pill">Desativada</span>'
             badge_cal = "Acesso revogado"
             acoes = (
                 f'<form method="post" action="/painel/profissionais/{html.escape(p.id)}/reativar?{qs}" '
                 f'style="display:inline">'
-                '<button type="submit" class="btn-secundario">Reativar</button></form>'
+                '<button type="submit" class="btn btn-secundario">Reativar</button></form>'
             )
         else:
-            badge_status = "Ativa"
+            pill_status = '<span class="pill pill-ok">Ativa</span>'
             if p.conexao_quebrada:
-                badge_cal = "Conexão quebrada — gere novo convite"
+                badge_cal = '<span class="pill pill-perigo">Conexão quebrada — gere novo convite</span>'
             elif p.google_calendar_id and p.refresh_token_enc:
-                badge_cal = f"Google Agenda conectado ({html.escape(p.google_email or 'OK')})"
+                badge_cal = (
+                    f'<span class="pill pill-accent">Google Agenda · '
+                    f"{html.escape(p.google_email or 'Conectada')}</span>"
+                )
             else:
-                badge_cal = "Google Agenda não conectado"
+                badge_cal = '<span class="pill">Sem Google Agenda</span>'
 
             btn_convite = ""
             if oauth_ativo:
                 btn_convite = (
                     f'<form method="post" action="/painel/profissionais/{html.escape(p.id)}/convite?{qs}" '
-                    f'style="display:inline;margin-right:8px">'
-                    '<button type="submit" class="btn-secundario">Gerar link de convite</button></form>'
+                    f'style="display:inline">'
+                    '<button type="submit" class="btn btn-secundario">Gerar link de convite</button></form>'
                 )
             btn_desativar = (
                 f'<form method="post" action="/painel/profissionais/{html.escape(p.id)}/desativar?{qs}" '
                 f'style="display:inline">'
-                '<button type="submit" class="btn-cancelar">Desativar</button></form>'
+                '<button type="submit" class="btn btn-cancelar">Desativar</button></form>'
             )
-            acoes = btn_convite + btn_desativar
+            acoes = f'<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">{btn_convite}{btn_desativar}</div>'
 
         folgas_str = ", ".join(p.folgas) if p.folgas else "nenhuma"
         linhas_prof.append(
-            f'<div class="cartao-ag">'
-            f"<div><strong>{html.escape(p.nome)}</strong> ({badge_status})</div>"
+            f'<div class="cartao-ag" data-prof-id="{html.escape(p.id)}">'
+            f'<div style="display:flex;align-items:center;justify-content:space-between;gap:10px">'
+            f'<div style="display:flex;align-items:center;gap:10px;min-width:0">'
+            f'<div class="avatar" data-avatar-cor="{av["cor"]}" style="{estilo_av}">{html.escape(av["iniciais"])}</div>'
+            f'<div style="min-width:0"><div class="prof-nome">{html.escape(p.nome)}</div>'
             f'<div class="meta">Folgas: {html.escape(folgas_str)} · Almoço: {html.escape(p.almoco_inicio)}–{html.escape(p.almoco_fim)}</div>'
-            f'<div class="meta">Agenda: {badge_cal}</div>'
-            f'<div style="margin-top:8px">{acoes}</div>'
+            f"</div></div>{pill_status}</div>"
+            f"<div>{badge_cal}</div>"
+            f"{acoes}"
             f"</div>"
         )
 
     checkboxes_servicos = "".join(
-        f'<label style="display:inline-block;margin-right:10px;font-size:0.9rem">'
+        f'<label style="display:inline-flex;align-items:center;gap:6px;margin:4px 12px 4px 0;font-size:0.9rem">'
         f'<input type="checkbox" name="servicos" value="{html.escape(s.id)}"> {html.escape(s.nome)}'
         f"</label>"
         for s in config.servicos
     )
 
     return f"""
-    <section class="secao" aria-label="Equipe e profissionais">
-      <h2>Equipe / Profissionais</h2>
+    <section id="equipe" class="card equipe-secao" aria-label="Equipe e profissionais">
+      <div class="eyebrow">EQUIPE</div>
+      <div class="card-header">
+        <h2 class="card-titulo">Equipe / Profissionais</h2>
+        <span class="pill">{len(profissionais)} cadastrada(s)</span>
+      </div>
       {banner_convite}
-      {''.join(linhas_prof) or '<p class="vazio">Nenhuma profissional cadastrada.</p>'}
-      <details style="margin-top:14px">
-        <summary style="cursor:pointer;font-weight:600">+ Cadastrar nova profissional</summary>
-        <form method="post" action="/painel/profissionais?{qs}" style="margin-top:12px">
-          <div style="margin-bottom:8px">
-            <label>Nome:<br><input type="text" name="nome" required style="width:100%;padding:8px"></label>
+      <div class="equipe-grid">
+        {''.join(linhas_prof) or '<p class="vazio">Nenhuma profissional cadastrada.</p>'}
+      </div>
+      <details style="margin-top:16px">
+        <summary style="cursor:pointer;font-weight:600;min-height:44px;display:inline-flex;align-items:center">+ Cadastrar nova profissional</summary>
+        <form method="post" action="/painel/profissionais?{qs}" style="margin-top:12px;max-width:520px;display:flex;flex-direction:column;gap:10px">
+          <div>
+            <label class="meta">Nome<br><input class="form-campo" type="text" name="nome" required></label>
           </div>
-          <div style="margin-bottom:8px">
-            Serviços:<br>{checkboxes_servicos}
+          <div>
+            <div class="meta" style="margin-bottom:4px">Serviços</div>
+            <div>{checkboxes_servicos}</div>
           </div>
-          <div style="margin-bottom:8px">
-            <label>Folga na semana (além do domingo):
-              <select name="folga_semana" style="padding:6px">
+          <div>
+            <label class="meta">Folga na semana (além do domingo)<br>
+              <select class="form-campo" name="folga_semana">
                 <option value="seg">Segunda</option>
                 <option value="ter">Terça</option>
                 <option value="qua">Quarta</option>
@@ -247,11 +207,11 @@ def renderizar_secao_equipe_html(
               </select>
             </label>
           </div>
-          <div style="margin-bottom:10px">
-            <label>Almoço: <input type="time" name="almoco_inicio" value="12:00" required> até
-            <input type="time" name="almoco_fim" value="13:00" required></label>
+          <div style="display:flex;gap:10px;flex-wrap:wrap">
+            <label class="meta" style="flex:1">Almoço início<br><input class="form-campo" type="time" name="almoco_inicio" value="12:00" required></label>
+            <label class="meta" style="flex:1">Almoço fim<br><input class="form-campo" type="time" name="almoco_fim" value="13:00" required></label>
           </div>
-          <button type="submit" class="btn-secundario">Salvar profissional</button>
+          <div><button type="submit" class="btn btn-primario">Salvar profissional</button></div>
         </form>
       </details>
     </section>

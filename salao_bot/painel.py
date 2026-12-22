@@ -37,6 +37,16 @@ from salao_bot.painel_google import (
     verificar_acesso_gerente,
 )
 from salao_bot.repositorio import AgendamentoRegistro, RepositorioSQLite
+from salao_bot.ui_tema import (
+    CSS_TEMA_PAINEL,
+    SCRIPT_TEMA_INIT,
+    SCRIPT_TEMA_TOGGLE,
+    avatar_profissional,
+    calcular_ocupacao_dia,
+    mascarar_telefone,
+    renderizar_anel_ocupacao_svg,
+    renderizar_rail_lateral,
+)
 
 _PLACEHOLDERS_TOKEN = {
     "",
@@ -159,7 +169,7 @@ def _renderizar_html_painel(
             "Profissional reativada na agenda.</div>"
         )
 
-    # Bloco de handoffs pendentes em destaque
+    # Bloco de handoffs pendentes como card de notificações com badge numérico e ponto de não resolvido
     if handoffs_pendentes:
         itens_handoff = []
         for h in handoffs_pendentes:
@@ -168,12 +178,14 @@ def _renderizar_html_painel(
             action_url = f"/painel/handoff/{h.id}/resolver?{_qs_acao(token, data_alvo)}"
             itens_handoff.append(
                 f"""
-                <div class="handoff-item">
-                  <div class="handoff-info">
-                    <div class="handoff-tel">Cliente: <strong>{html.escape(h.telefone)}</strong></div>
-                    <div class="handoff-motivo">{html.escape(motivo_legivel)}</div>
-                    <div class="meta">Recebido em {html.escape(hora_h)}</div>
+                <div class="handoff-item" data-handoff-id="{h.id}">
+                  <div class="handoff-topo">
+                    <span class="dot-unread" aria-hidden="true"></span>
+                    <strong>{html.escape(mascarar_telefone(h.telefone))}</strong>
+                    <span class="meta" title="{html.escape(h.telefone)}">({html.escape(h.telefone)})</span>
                   </div>
+                  <div class="handoff-motivo">{html.escape(motivo_legivel)}</div>
+                  <div class="meta">Recebido em {html.escape(hora_h)}</div>
                   <form method="post" action="{html.escape(action_url)}">
                     <button type="submit" class="btn btn-secundario">Marcar como atendido</button>
                   </form>
@@ -181,35 +193,62 @@ def _renderizar_html_painel(
                 """
             )
         secao_handoff = f"""
-        <section class="card card-handoff" aria-label="Pedidos aguardando humano">
-          <h2>Aguardando atendimento humano ({len(handoffs_pendentes)})</h2>
+        <section class="card" data-card-handoffs="true" aria-label="Pedidos aguardando humano">
+          <div class="eyebrow">PRECISA DE ATENÇÃO</div>
+          <div class="card-header">
+            <h2 class="card-titulo">Aguardando atendimento humano ({len(handoffs_pendentes)})</h2>
+            <span class="badge-num" data-handoff-badge="true">{len(handoffs_pendentes)}</span>
+          </div>
           {''.join(itens_handoff)}
         </section>
         """
     else:
         secao_handoff = """
-        <section class="card card-handoff-ok" aria-label="Pedidos aguardando humano">
-          <h2>Atendimento humano</h2>
+        <section class="card" data-card-handoffs="true" aria-label="Pedidos aguardando humano">
+          <div class="eyebrow">PRECISA DE ATENÇÃO</div>
+          <div class="card-header">
+            <h2 class="card-titulo">Atendimento humano</h2>
+            <span class="pill pill-ok" data-handoff-badge="true">0</span>
+          </div>
           <p class="vazio">Nenhum pedido aguardando resposta humana no momento.</p>
         </section>
         """
 
-    # Blocos por profissional (ativas do banco)
+    # Blocos por profissional (ativas do banco) com avatar pastel, anel de ocupação e timeline
     blocos_prof = []
     for prof in config_ativa.profissionais:
         ags_prof = por_prof.get(prof.id, [])
         confirmados = [a for a in ags_prof if a.status == "confirmado"]
         cancelados = [a for a in ags_prof if a.status == "cancelado"]
 
+        av = avatar_profissional(prof.id, prof.nome)
+        estilo_av = (
+            f"--av-bg-light:{av['bg_light']};--av-fg-light:{av['fg_light']};"
+            f"--av-bg-dark:{av['bg_dark']};--av-fg-dark:{av['fg_dark']};"
+        )
+        minutos_ocupados = sum(a.duracao_minutos for a in confirmados)
+
         if expediente_dia is None:
-            status_dia = '<span class="badge badge-neutro">Salão fechado</span>'
+            status_dia = '<span class="pill">Salão fechado</span>'
+            pct_ocup = 0
         elif dia_sigla in prof.folgas:
-            status_dia = '<span class="badge badge-aviso">Folga hoje</span>'
+            status_dia = '<span class="pill pill-aviso">Folga hoje</span>'
+            pct_ocup = 0
         else:
             status_dia = (
-                f'<span class="badge badge-ok">Almoço '
+                f'<span class="pill pill-ok">Almoço '
                 f'{prof.almoco.inicio.strftime("%H:%M")}–{prof.almoco.fim.strftime("%H:%M")}</span>'
             )
+            pct_ocup = calcular_ocupacao_dia(
+                minutos_ocupados,
+                expediente_dia.inicio,
+                expediente_dia.fim,
+                prof.almoco.inicio,
+                prof.almoco.fim,
+            )
+
+        nomes_servicos = [config_ativa.obter_servico(sid).nome for sid in prof.servicos[:3]]
+        meta_servicos = " · ".join(nomes_servicos)
 
         itens_html = []
         if not confirmados:
@@ -219,16 +258,23 @@ def _renderizar_html_painel(
                 srv = config_ativa.obter_servico(ag.servico_id)
                 fim_ag = ag.inicio + timedelta(minutes=ag.duracao_minutos)
                 cancel_url = f"/painel/cancelar/{ag.codigo}?{_qs_acao(token, data_alvo)}"
+                tel_mascarado = mascarar_telefone(ag.telefone)
                 itens_html.append(
                     f"""
-                    <div class="agendamento" data-codigo="{html.escape(ag.codigo)}">
-                      <div class="ag-topo">
-                        <span class="ag-hora">{ag.inicio.strftime('%H:%M')} – {fim_ag.strftime('%H:%M')}</span>
-                        <span class="ag-codigo">Código: {html.escape(ag.codigo)}</span>
+                    <div class="agendamento" data-codigo="{html.escape(ag.codigo)}" data-cliente="{html.escape(ag.telefone)}">
+                      <div class="ag-principal">
+                        <div class="ag-hora-grande">{ag.inicio.strftime('%H:%M')}</div>
+                        <div class="ag-detalhes">
+                          <div class="ag-servico">
+                            {html.escape(srv.nome)}
+                            <span class="pill pill-accent" style="margin-left:6px">{ag.duracao_minutos} min</span>
+                          </div>
+                          <div class="ag-meta" title="Cliente: {html.escape(ag.telefone)}">
+                            {ag.inicio.strftime('%H:%M')}–{fim_ag.strftime('%H:%M')} · Cliente {html.escape(tel_mascarado)} · Código {html.escape(ag.codigo)}
+                          </div>
+                        </div>
                       </div>
-                      <div class="ag-servico">{html.escape(srv.nome)} ({ag.duracao_minutos} min)</div>
-                      <div class="ag-cliente">Cliente: {html.escape(ag.telefone)}</div>
-                      <form method="post" action="{html.escape(cancel_url)}" class="ag-acoes">
+                      <form method="post" action="{html.escape(cancel_url)}">
                         <button type="submit" class="btn btn-perigo">Cancelar pelo salão</button>
                       </form>
                     </div>
@@ -238,7 +284,7 @@ def _renderizar_html_painel(
         if cancelados:
             itens_cancelados = []
             for ag in cancelados:
-                srv = config.obter_servico(ag.servico_id)
+                srv = config_ativa.obter_servico(ag.servico_id)
                 origem_txt = (
                     "cancelado pelo salão"
                     if ag.cancelado_por == "salao"
@@ -248,46 +294,69 @@ def _renderizar_html_painel(
                 )
                 itens_cancelados.append(
                     f"""
-                    <div class="agendamento ag-cancelado">
-                      <span>{ag.inicio.strftime('%H:%M')} · {html.escape(srv.nome)} · {html.escape(ag.telefone)} · Código {html.escape(ag.codigo)} ({origem_txt})</span>
+                    <div class="agendamento ag-cancelado" data-cliente="{html.escape(ag.telefone)}">
+                      <span>{ag.inicio.strftime('%H:%M')} · {html.escape(srv.nome)} · {html.escape(mascarar_telefone(ag.telefone))} · Código {html.escape(ag.codigo)} ({origem_txt})</span>
                     </div>
                     """
                 )
             itens_html.append(
-                f'<div class="lista-cancelados"><div class="subtitulo">Cancelados do dia</div>{"".join(itens_cancelados)}</div>'
+                f'<div style="margin-top:8px"><div class="eyebrow">Cancelados</div>{"".join(itens_cancelados)}</div>'
             )
 
         blocos_prof.append(
             f"""
-            <section class="card card-prof">
-              <div class="prof-cabecalho">
-                <h3>{html.escape(prof.nome)}</h3>
-                {status_dia}
+            <article class="prof-bloco" data-prof-agenda="{html.escape(prof.id)}">
+              <div class="prof-topo">
+                <div class="prof-id-wrap">
+                  <div class="avatar" data-avatar-cor="{av['cor']}" style="{estilo_av}">{html.escape(av['iniciais'])}</div>
+                  <div style="min-width:0">
+                    <div class="prof-nome">{html.escape(prof.nome)}</div>
+                    <div class="prof-meta">{html.escape(meta_servicos)}</div>
+                    <div style="margin-top:6px">{status_dia}</div>
+                  </div>
+                </div>
+                {renderizar_anel_ocupacao_svg(pct_ocup)}
               </div>
-              {''.join(itens_html)}
-            </section>
+              <div class="timeline">
+                {"".join(itens_html)}
+              </div>
+            </article>
             """
         )
 
     # Notificações recentes à recepção
     if notificacoes_recentes:
         itens_notif = "".join(
-            f'<li class="notif-item"><span class="meta">{n.criado_em.strftime("%d/%m %H:%M")}</span> — {html.escape(n.mensagem)}</li>'
+            f"<li><strong>{n.criado_em.strftime('%d/%m %H:%M')}</strong> — {html.escape(n.mensagem)}</li>"
             for n in notificacoes_recentes
         )
         secao_notif = f"""
-        <section class="card">
-          <h2>Últimos avisos à recepção ({len(notificacoes_recentes)})</h2>
-          <ul class="notif-lista">{itens_notif}</ul>
+        <section class="card" aria-label="Últimos avisos à recepção">
+          <div class="eyebrow">AVISOS</div>
+          <div class="card-header">
+            <h2 class="card-titulo">Últimos avisos à recepção</h2>
+            <span class="pill">{len(notificacoes_recentes)}</span>
+          </div>
+          <ul class="lista-notifs">{itens_notif}</ul>
         </section>
         """
     else:
         secao_notif = """
-        <section class="card">
-          <h2>Avisos à recepção</h2>
+        <section class="card" aria-label="Últimos avisos à recepção">
+          <div class="eyebrow">AVISOS</div>
+          <div class="card-header">
+            <h2 class="card-titulo">Últimos avisos à recepção</h2>
+          </div>
           <p class="vazio">Nenhum aviso registrado ainda.</p>
         </section>
         """
+
+    ontem = hoje - timedelta(days=1)
+    amanha = hoje + timedelta(days=1)
+    cls_ontem = "seg-btn ativo" if data_alvo == ontem else "seg-btn"
+    cls_hoje = "seg-btn ativo" if data_alvo == hoje else "seg-btn"
+    cls_amanha = "seg-btn ativo" if data_alvo == amanha else "seg-btn"
+    eyebrow_dia = "HOJE" if data_alvo == hoje else ("ONTEM" if data_alvo == ontem else ("AMANHÃ" if data_alvo == amanha else "AGENDA"))
 
     return f"""<!DOCTYPE html>
 <html lang="pt-BR">
@@ -295,161 +364,75 @@ def _renderizar_html_painel(
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Painel do Dia — {html.escape(config.salao.nome)}</title>
-  <style>
-    :root {{
-      --bg: #f4f4f5;
-      --card: #ffffff;
-      --texto: #18181b;
-      --muted: #63636b;
-      --borda: #e4e4e7;
-      --acento: #b08d57;
-      --primaria: #18181b;
-      --perigo: #b42318;
-      --perigo-bg: #fef2f2;
-      --ok-bg: #f0fdf4;
-      --ok-texto: #15803d;
-    }}
-    * {{ box-sizing: border-box; }}
-    body {{
-      margin: 0; padding: 20px 16px 32px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      font-size: 17px; line-height: 1.45;
-      background: var(--bg); color: var(--texto);
-    }}
-    .container {{ max-width: 680px; margin: 0 auto; }}
-    header {{ margin-bottom: 18px; }}
-    .eyebrow {{
-      font-size: 0.72rem; letter-spacing: 0.16em; text-transform: uppercase;
-      color: var(--acento); font-weight: 700;
-    }}
-    h1 {{
-      font-family: Georgia, "Times New Roman", serif;
-      font-size: 1.9rem; font-weight: 600; margin: 4px 0 2px;
-    }}
-    h2 {{
-      font-size: 0.8rem; letter-spacing: 0.12em; text-transform: uppercase;
-      color: var(--muted); margin: 22px 0 10px;
-    }}
-    h3 {{ font-size: 1.08rem; margin: 0; }}
-    .selo-demo {{ color: var(--muted); font-size: 0.85rem; }}
-    .stats {{ display: flex; gap: 8px; margin: 16px 0 4px; }}
-    .stat {{
-      flex: 1; background: var(--card); border: 1px solid var(--borda);
-      border-radius: 14px; padding: 12px 14px;
-    }}
-    .stat b {{ display: block; font-size: 1.5rem; line-height: 1.15; }}
-    .stat span {{ font-size: 0.78rem; color: var(--muted); }}
-    .nav-dias {{ display: flex; gap: 8px; margin-top: 12px; }}
-    .card {{
-      background: var(--card); border: 1px solid var(--borda);
-      border-radius: 16px; padding: 16px; margin-bottom: 12px;
-    }}
-    .card-handoff {{ background: var(--perigo-bg); border: 1.5px solid #f0b8b2; }}
-    .card-handoff h2 {{ color: var(--perigo); margin-top: 0; }}
-    .card-handoff-ok {{ background: var(--card); }}
-    .card-handoff-ok h2 {{ margin-top: 0; }}
-    .handoff-item {{
-      border-top: 1px solid #f3d2ce; padding-top: 12px; margin-top: 12px;
-      display: flex; flex-direction: column; gap: 10px;
-    }}
-    .handoff-item:first-of-type {{ border-top: none; padding-top: 0; margin-top: 0; }}
-    .handoff-motivo {{ font-weight: 600; }}
-    .prof-cabecalho {{
-      display: flex; justify-content: space-between; align-items: baseline;
-      flex-wrap: wrap; gap: 8px; margin-bottom: 4px;
-    }}
-    .badge {{
-      display: inline-block; padding: 3px 10px; border-radius: 999px;
-      font-size: 0.8rem; font-weight: 600; color: var(--muted);
-      border: 1px solid var(--borda); background: #fafafa;
-    }}
-    .badge-aviso {{ color: var(--perigo); border-color: #f0b8b2; background: var(--perigo-bg); }}
-    .agendamento {{
-      display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px;
-      border-top: 1px solid var(--borda); padding: 14px 0 4px; margin-top: 10px;
-    }}
-    .ag-topo {{ display: flex; flex-direction: column; min-width: 96px; }}
-    .ag-hora {{ font-size: 1.25rem; font-weight: 700; white-space: nowrap; }}
-    .ag-codigo {{ font-size: 0.75rem; color: var(--muted); }}
-    .ag-servico {{ font-weight: 600; }}
-    .ag-cliente {{ color: var(--muted); font-size: 0.9rem; width: 100%; }}
-    .ag-acoes {{ margin-left: auto; }}
-    .ag-cancelado {{
-      color: var(--muted); text-decoration: line-through;
-      font-size: 0.88rem; padding: 8px 0; border-top: 1px solid var(--borda);
-    }}
-    .subtitulo {{
-      font-size: 0.78rem; letter-spacing: 0.1em; text-transform: uppercase;
-      font-weight: 700; color: var(--muted); margin: 14px 0 4px;
-    }}
-    .btn {{
-      display: inline-block; min-height: 48px; padding: 12px 18px;
-      border-radius: 12px; font-size: 1rem; font-weight: 600;
-      text-decoration: none; text-align: center; cursor: pointer; border: none;
-    }}
-    .btn:active {{ transform: scale(0.985); }}
-    @media (prefers-reduced-motion: reduce) {{ .btn:active {{ transform: none; }} }}
-    .btn-nav {{
-      background: var(--card); color: var(--texto);
-      border: 1px solid var(--borda); flex: 1;
-    }}
-    .btn-hoje {{ background: var(--primaria); color: #ffffff; border-color: var(--primaria); }}
-    .btn-perigo {{
-      background: transparent; color: var(--perigo);
-      border: 1px solid #e7c4c0; min-height: 44px; padding: 9px 16px; font-size: 0.92rem;
-    }}
-    .btn-secundario {{ background: var(--primaria); color: #ffffff; width: 100%; }}
-    .alerta {{
-      padding: 12px 14px; border-radius: 12px; margin-bottom: 14px; font-weight: 500;
-    }}
-    .alerta-ok {{
-      background: var(--ok-bg); color: var(--ok-texto); border: 1px solid #bbf7d0;
-    }}
-    .vazio {{ color: var(--muted); margin: 6px 0 2px; }}
-    .meta {{ color: var(--muted); font-size: 0.85rem; }}
-    .notif-lista {{ margin: 0; padding-left: 18px; }}
-    .notif-item {{ margin-bottom: 8px; font-size: 0.92rem; }}
-    a:focus-visible, button:focus-visible {{
-      outline: 3px solid var(--acento); outline-offset: 2px;
-    }}
-  </style>
+  {SCRIPT_TEMA_INIT}
+  <style>{CSS_TEMA_PAINEL}</style>
 </head>
 <body>
-  <main class="container">
-    <header>
-      <div class="eyebrow">{html.escape(config.salao.nome)} · Painel do dia</div>
-      <h1>{html.escape(_formatar_data_extenso(data_alvo))}</h1>
-      <div class="selo-demo">MVP · Dados fictícios editáveis · Fuso: {html.escape(config.salao.fuso_horario)}</div>
-      <div class="stats">
-        <div class="stat"><b>{total_confirmados}</b><span>agendamentos hoje</span></div>
-        <div class="stat"><b>{len(handoffs_pendentes)}</b><span>aguardando humano</span></div>
-        <div class="stat"><b>{len(notificacoes_recentes)}</b><span>avisos à recepção</span></div>
+  <div class="app-shell">
+    {renderizar_rail_lateral(ativo="agenda", oauth_ativo=oauth_ativo)}
+    <main class="conteudo">
+      <header class="topo-header">
+        <div>
+          <div class="eyebrow">{eyebrow_dia} · {html.escape(config.salao.nome)}</div>
+          <h1 class="titulo-pagina">{html.escape(_formatar_data_extenso(data_alvo))}</h1>
+          <p class="subtitulo-meta">Fuso: {html.escape(config.salao.fuso_horario)} · Dados configuráveis</p>
+        </div>
+        <nav class="segmented" aria-label="Navegação de dias">
+          <a class="seg-btn" href="{html.escape(_url_painel(token, dia_anterior))}" title="Dia anterior" aria-label="Dia anterior">←</a>
+          <a class="{cls_ontem}" href="{html.escape(_url_painel(token, ontem))}">Ontem</a>
+          <a class="{cls_hoje}" href="{html.escape(_url_painel(token, hoje))}">Hoje</a>
+          <a class="{cls_amanha}" href="{html.escape(_url_painel(token, amanha))}">Amanhã</a>
+          <a class="seg-btn" href="{html.escape(_url_painel(token, dia_seguinte))}" title="Próximo dia" aria-label="Próximo dia">→</a>
+        </nav>
+      </header>
+
+      {banner_aviso}
+
+      <section class="stats-grid" aria-label="Resumo do dia">
+        <div class="card stat-card">
+          <div class="eyebrow">MARCAÇÕES</div>
+          <div class="stat-valor">{total_confirmados}</div>
+          <div class="stat-meta">confirmadas no dia</div>
+        </div>
+        <div class="card stat-card">
+          <div class="eyebrow">ATENDIMENTO HUMANO</div>
+          <div class="stat-valor">{len(handoffs_pendentes)}</div>
+          <div class="stat-meta">aguardando resposta</div>
+        </div>
+        <div class="card stat-card">
+          <div class="eyebrow">AVISOS</div>
+          <div class="stat-valor">{len(notificacoes_recentes)}</div>
+          <div class="stat-meta">enviados à recepção</div>
+        </div>
+      </section>
+
+      <div class="dashboard-grid">
+        <section id="agenda" class="card" aria-label="Agenda do dia por profissional">
+          <div class="eyebrow">AGENDA DO DIA</div>
+          <div class="card-header">
+            <h2 class="card-titulo">Agenda por profissional</h2>
+            <span class="pill pill-accent">{len(config_ativa.profissionais)} ativa(s)</span>
+          </div>
+          {''.join(blocos_prof) or '<p class="vazio">Nenhuma profissional ativa na agenda.</p>'}
+        </section>
+
+        <div class="coluna-stack">
+          {secao_handoff}
+          {secao_notif}
+        </div>
       </div>
-      <nav class="nav-dias" aria-label="Navegação de dias">
-        <a class="btn btn-nav" href="{html.escape(_url_painel(token, dia_anterior))}">← Dia anterior</a>
-        <a class="btn btn-nav btn-hoje" href="{html.escape(_url_painel(token, hoje))}">Hoje</a>
-        <a class="btn btn-nav" href="{html.escape(_url_painel(token, dia_seguinte))}">Próximo dia →</a>
-      </nav>
-    </header>
 
-    {banner_aviso}
-    {secao_handoff}
-
-    <section aria-label="Agenda do dia por profissional">
-      <h2>Agenda por profissional</h2>
-      {''.join(blocos_prof)}
-    </section>
-
-    {secao_notif}
-    {renderizar_secao_equipe_html(
-        config=config_ativa,
-        profissionais=repo.listar_profissionais(apenas_ativas=False),
-        data_alvo=data_alvo,
-        token_query=token,
-        link_convite_gerado=convite_link,
-        oauth_ativo=oauth_ativo,
-    )}
-  </main>
+      {renderizar_secao_equipe_html(
+          config=config_ativa,
+          profissionais=repo.listar_profissionais(apenas_ativas=False),
+          data_alvo=data_alvo,
+          token_query=token,
+          link_convite_gerado=convite_link,
+          oauth_ativo=oauth_ativo,
+      )}
+    </main>
+  </div>
+  {SCRIPT_TEMA_TOGGLE}
 </body>
 </html>
 """
