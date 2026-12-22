@@ -4,7 +4,7 @@
 # e será substituído após o levantamento real com a dona.
 
 salao:
-  nome: "Salão (exemplo — dados genéricos)"
+  nome: "Studio Fabiana Rocha"
   fuso_horario: "America/Fortaleza"
 
 # [HIPÓTESE] Regras operacionais configuráveis

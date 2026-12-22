@@ -268,7 +268,7 @@ class FluxoConversaTests(unittest.TestCase):
             "mas quanto custa o corte?",
             agora=AGORA_REF,
         )
-        self.assertEqual(r2.estado, "inicio")
+        self.assertEqual(r2.estado, "aguardando_humano")
         self.assertIsNotNone(r2.handoff)
         self.assertEqual(r2.handoff.motivo, "insistencia_fora_do_fluxo")
         self.assertNotIn("R$", r2.texto)
@@ -281,7 +281,7 @@ class FluxoConversaTests(unittest.TestCase):
         self.assertIsNone(r1.handoff)
 
         r2 = self.motor.processar_mensagem("5511900000004", "xyz123", agora=AGORA_REF)
-        self.assertEqual(r2.estado, "inicio")
+        self.assertEqual(r2.estado, "aguardando_humano")
         self.assertIsNotNone(r2.handoff)
         self.assertEqual(r2.handoff.motivo, "nao_entendeu_2x")
         self.assertEqual(len(self.repo.listar_handoffs(apenas_pendentes=True)), 1)
@@ -290,7 +290,7 @@ class FluxoConversaTests(unittest.TestCase):
         self.motor.processar_mensagem("5511900000005", "oi", agora=AGORA_REF)
         self.motor.processar_mensagem("5511900000005", "1", agora=AGORA_REF)  # escolhendo_profissional
         r = self.motor.processar_mensagem("5511900000005", "humano", agora=AGORA_REF)
-        self.assertEqual(r.estado, "inicio")
+        self.assertEqual(r.estado, "aguardando_humano")
         self.assertIsNotNone(r.handoff)
         self.assertEqual(r.handoff.motivo, "solicitacao_cliente")
         self.assertEqual(r.handoff.contexto["estado_anterior"], "escolhendo_profissional")
@@ -305,7 +305,7 @@ class FluxoConversaTests(unittest.TestCase):
 
         motor_eval.processar_mensagem("5511900000006", "oi", agora=AGORA_REF)
         r = motor_eval.processar_mensagem("5511900000006", "3", agora=AGORA_REF)  # Coloração
-        self.assertEqual(r.estado, "inicio")
+        self.assertEqual(r.estado, "aguardando_humano")
         self.assertIsNotNone(r.handoff)
         self.assertEqual(r.handoff.motivo, "servico_requer_avaliacao")
         self.assertEqual(len(self.repo.listar_agendamentos()), 0)
@@ -320,7 +320,8 @@ class FluxoConversaTests(unittest.TestCase):
         r_exp = self.motor.processar_mensagem("5511900000007", "1", agora=depois)
         self.assertTrue(r_exp.sessao_expirada)
         self.assertEqual(r_exp.estado, "escolhendo_servico")
-        self.assertIn("expirou", r_exp.texto)
+        self.assertIn("recomeçar", r_exp.texto.lower())
+        self.assertNotIn("expirou", r_exp.texto.lower())
 
     def test_fuso_horario_iana_usado_no_relogio_padrao(self) -> None:
         agora_salao = agora_no_fuso_salao(self.config)
@@ -350,12 +351,82 @@ class FluxoConversaTests(unittest.TestCase):
             numero_atendente,
             agora=AGORA_REF,
         )
-        self.assertEqual(r_handoff.estado, "inicio")
+        self.assertEqual(r_handoff.estado, "aguardando_humano")
         self.assertIsNotNone(r_handoff.handoff)
         self.assertEqual(r_handoff.handoff.motivo, "pediu_atendente_menu")
         handoffs = self.repo.listar_handoffs(apenas_pendentes=True)
         self.assertEqual(len(handoffs), 1)
         self.assertEqual(handoffs[0].motivo, "pediu_atendente_menu")
+
+    def test_saudacao_contem_nome_studio_fabiana_rocha(self) -> None:
+        r = self.motor.processar_mensagem("5511900000010", "oi", agora=AGORA_REF)
+        self.assertIn("Studio Fabiana Rocha", r.texto)
+        self.assertIn("assistente virtual", r.texto.lower())
+
+    def test_handoff_dentro_e_fora_do_expediente_calcula_expectativa(self) -> None:
+        # Dentro do expediente: sexta 18/12/2026 às 14:00 (expediente 09:00–19:00)
+        dentro = datetime(2026, 12, 18, 14, 0)
+        r_dentro = self.motor.processar_mensagem("5511900000011", "humano", agora=dentro)
+        self.assertEqual(r_dentro.estado, "aguardando_humano")
+        self.assertIn("Studio Fabiana Rocha", r_dentro.texto)
+        self.assertIn("nesta conversa", r_dentro.texto.lower())
+        self.assertIn("em horário comercial", r_dentro.texto.lower())
+
+        # Fora do expediente (sábado à noite -> domingo fechado -> abre segunda-feira 21/12 às 09:00)
+        sabado_noite = datetime(2026, 12, 19, 20, 30)
+        r_fora = self.motor.processar_mensagem("5511900000012", "humano", agora=sabado_noite)
+        self.assertEqual(r_fora.estado, "aguardando_humano")
+        self.assertIn("fora do expediente", r_fora.texto.lower())
+        self.assertIn("segunda-feira", r_fora.texto.lower())
+        self.assertIn("09:00", r_fora.texto)
+
+        # Antes de abrir no mesmo dia (sexta 07:30 -> abre hoje às 09:00)
+        antes_abrir = datetime(2026, 12, 18, 7, 30)
+        r_cedo = self.motor.processar_mensagem("5511900000013", "humano", agora=antes_abrir)
+        self.assertIn("hoje a partir das 09:00", r_cedo.texto.lower())
+
+    def test_apos_handoff_bot_silencia_sem_duplicar_e_menu_retoma(self) -> None:
+        tel = "5511900000014"
+        self.motor.processar_mensagem(tel, "oi", agora=AGORA_REF)
+        self.motor.processar_mensagem(tel, "1", agora=AGORA_REF)  # Corte feminino
+        r_h = self.motor.processar_mensagem(tel, "atendente", agora=AGORA_REF)
+        self.assertEqual(r_h.estado, "aguardando_humano")
+        self.assertEqual(len(self.repo.listar_handoffs(apenas_pendentes=True)), 1)
+        self.assertEqual(r_h.handoff.contexto["dados_sessao"]["servico_id"], "corte_feminino")
+
+        # Mensagens seguintes (inclusive horas depois) ficam em silêncio e não duplicam handoff
+        r_sil1 = self.motor.processar_mensagem(tel, "Oi, alguém aí?", agora=AGORA_REF + timedelta(minutes=5))
+        self.assertEqual(r_sil1.estado, "aguardando_humano")
+        self.assertEqual(r_sil1.texto, "")
+        self.assertEqual(r_sil1.opcoes, [])
+        self.assertIsNone(r_sil1.handoff)
+
+        r_sil2 = self.motor.processar_mensagem(tel, "1", agora=AGORA_REF + timedelta(hours=2))
+        self.assertEqual(r_sil2.estado, "aguardando_humano")
+        self.assertEqual(r_sil2.texto, "")
+        self.assertEqual(len(self.repo.listar_handoffs(apenas_pendentes=True)), 1)
+
+        # Digitar 'menu' retoma a assistente virtual
+        r_volta = self.motor.processar_mensagem(tel, "menu", agora=AGORA_REF + timedelta(hours=2, minutes=1))
+        self.assertEqual(r_volta.estado, "escolhendo_servico")
+        self.assertIn("voltou para a assistente virtual", r_volta.texto.lower())
+        self.assertIn("Studio Fabiana Rocha", r_volta.texto)
+        self.assertEqual(len(r_volta.opcoes), len(self.config.servicos) + 1)
+
+    def test_confirmacao_traz_codigo_resumo_e_instrucoes_cancelar_remarcar(self) -> None:
+        tel = "5511900000015"
+        self.motor.processar_mensagem(tel, "oi", agora=AGORA_REF)
+        self.motor.processar_mensagem(tel, "1", agora=AGORA_REF)
+        self.motor.processar_mensagem(tel, "1", agora=AGORA_REF)
+        self.motor.processar_mensagem(tel, "19/12 10:00", agora=AGORA_REF)
+        r_conf = self.motor.processar_mensagem(tel, "1", agora=AGORA_REF)
+
+        ags = self.repo.listar_agendamentos_cliente(tel)
+        self.assertEqual(len(ags), 1)
+        self.assertIn("Agendamento confirmado!", r_conf.texto)
+        self.assertIn(ags[0].codigo, r_conf.texto)
+        self.assertIn("cancelar", r_conf.texto.lower())
+        self.assertIn("remarcar", r_conf.texto.lower())
 
 
 if __name__ == "__main__":

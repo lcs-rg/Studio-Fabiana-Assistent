@@ -51,6 +51,16 @@ _NOMES_DIAS: dict[DiaSemana, str] = {
     "dom": "dom",
 }
 
+_NOMES_DIAS_COMPLETOS: dict[DiaSemana, str] = {
+    "seg": "segunda-feira",
+    "ter": "terça-feira",
+    "qua": "quarta-feira",
+    "qui": "quinta-feira",
+    "sex": "sexta-feira",
+    "sab": "sábado",
+    "dom": "domingo",
+}
+
 _MAX_SLOTS_EXIBIDOS = 12
 _MAX_DIAS_EXIBIDOS = 6
 
@@ -290,6 +300,26 @@ class MotorConversa:
         texto_limpo = texto.strip()
         texto_norm = _normalizar_texto(texto_limpo)
 
+        # Quando a conversa foi transferida para atendimento humano, o bot fica em silêncio:
+        # mensagens seguintes não reiniciam o menu nem duplicam o handoff; só volta se digitar 'menu'.
+        if sessao.estado == "aguardando_humano":
+            if texto_norm in {"menu", "/menu"}:
+                sessao.estado = "inicio"
+                sessao.dados = {}
+                return self._iniciar_agendamento(
+                    sessao=sessao,
+                    agora=ref_agora,
+                    prefixo=(
+                        f"Você voltou para a assistente virtual do {self.config.salao.nome}."
+                    ),
+                )
+            return self._salvar_e_responder(
+                sessao,
+                ref_agora,
+                texto="",
+                opcoes=[],
+            )
+
         # Comandos globais acessíveis de qualquer estado
         if texto_norm in {
             "humano",
@@ -299,6 +329,8 @@ class MotorConversa:
             "falar com humano",
             "falar com pessoa",
             "falar com uma pessoa",
+            "falar com atendente",
+            "falar com uma atendente",
             "quero falar com humano",
         }:
             return self._executar_handoff(
@@ -329,16 +361,16 @@ class MotorConversa:
             return self._iniciar_agendamento(
                 sessao=sessao,
                 agora=ref_agora,
-                prefixo="Voltando ao início.",
+                prefixo="Tudo bem, vamos voltar ao início.",
                 sessao_expirada=expirou,
             )
 
-        # Se a sessão expirou, reinicia limpa e informa antes de apresentar o menu
+        # Se ficou inativa por tempo demais, recomeça limpa sem jargão técnico
         if expirou:
             return self._iniciar_agendamento(
                 sessao=sessao,
                 agora=ref_agora,
-                prefixo="Sua sessão anterior expirou por inatividade. Vamos recomeçar do início.",
+                prefixo="Faz um tempinho que paramos por aqui. Vamos recomeçar?",
                 sessao_expirada=True,
             )
 
@@ -386,6 +418,40 @@ class MotorConversa:
         sessao.dados["erros_consecutivos"] = 0
         sessao.dados["fora_do_fluxo_count"] = 0
 
+    def _expectativa_atendimento_humano(self, agora: datetime) -> str:
+        """Calcula expectativa honesta de resposta a partir do expediente do `salao.yaml`."""
+        dia_hoje = dia_semana_de_data(agora.date())
+        intervalo_hoje = self.config.expediente[dia_hoje]
+        if intervalo_hoje is not None and intervalo_hoje.inicio <= agora.time() < intervalo_hoje.fim:
+            return "Em horário comercial, respondemos o quanto antes."
+
+        if intervalo_hoje is not None and agora.time() < intervalo_hoje.inicio:
+            hora_abertura = intervalo_hoje.inicio.strftime("%H:%M")
+            return (
+                f"No momento estamos fora do expediente. "
+                f"Retornaremos hoje a partir das {hora_abertura}."
+            )
+
+        for delta in range(1, 8):
+            prox_data = agora.date() + timedelta(days=delta)
+            prox_sigla = dia_semana_de_data(prox_data)
+            prox_intervalo = self.config.expediente[prox_sigla]
+            if prox_intervalo is not None:
+                hora_abertura = prox_intervalo.inicio.strftime("%H:%M")
+                dia_nome = _NOMES_DIAS_COMPLETOS[prox_sigla]
+                if delta == 1:
+                    return (
+                        f"No momento estamos fora do expediente. "
+                        f"Retornaremos amanhã ({dia_nome}), a partir das {hora_abertura}."
+                    )
+                return (
+                    f"No momento estamos fora do expediente. "
+                    f"Retornaremos {dia_nome} ({prox_data.strftime('%d/%m')}), "
+                    f"a partir das {hora_abertura}."
+                )
+
+        return "Retornaremos assim que o studio estiver aberto."
+
     def _executar_handoff(
         self,
         *,
@@ -411,13 +477,20 @@ class MotorConversa:
             contexto=contexto,
             agora=agora,
         )
-        sessao.estado = "inicio"
+        sessao.estado = "aguardando_humano"
         sessao.dados = {}
-        texto = mensagem_customizada or (
-            "Encaminhei seu pedido para atendimento humano com a equipe do salão. "
-            "Uma pessoa vai te responder por aqui em breve.\n"
-            "(Se quiser iniciar um novo agendamento depois, é só mandar uma mensagem.)"
+
+        expectativa = self._expectativa_atendimento_humano(agora)
+        transferencia = (
+            f"Uma atendente do {self.config.salao.nome} vai responder você por aqui, nesta conversa. "
+            f"{expectativa}\n"
+            "Se quiser voltar para a assistente virtual depois, é só digitar 'menu'."
         )
+        if mensagem_customizada:
+            texto = f"{mensagem_customizada}\n\n{transferencia}"
+        else:
+            texto = f"Certo! Já chamei nossa equipe.\n{transferencia}"
+
         return self._salvar_e_responder(
             sessao,
             agora,
@@ -447,13 +520,12 @@ class MotorConversa:
                     ultima_mensagem=texto_limpo,
                     agora=agora,
                     mensagem_customizada=(
-                        "Como você precisa de informações além do agendamento automático, "
-                        "encaminhei sua conversa para uma pessoa do salão te responder em breve."
+                        "Para te ajudar melhor com essa dúvida, vou passar seu atendimento para a equipe."
                     ),
                 )
 
             info = self._montar_resposta_basica(tipo_fora)
-            corpo = f"{info}\n\nVoltando ao seu atendimento:\n{prompt_atual}"
+            corpo = f"{info}\n\nContinuando seu agendamento:\n{prompt_atual}"
             return self._salvar_e_responder(
                 sessao,
                 agora,
@@ -470,14 +542,14 @@ class MotorConversa:
                 ultima_mensagem=texto_limpo,
                 agora=agora,
                 mensagem_customizada=(
-                    "Não consegui entender sua escolha. Para não te atrapalhar, "
-                    "encaminhei seu pedido para uma pessoa do salão continuar o atendimento."
+                    "Desculpe, ainda não consegui entender sua escolha. "
+                    "Para não te atrasar, vou chamar alguém da equipe para continuar com você."
                 ),
             )
 
         corpo = (
-            "Desculpe, não entendi essa opção. Por favor, escolha um dos números abaixo "
-            "(ou digite 'humano', 'cancelar' ou 'remarcar'):\n\n"
+            "Desculpe, não entendi essa opção. "
+            "Escolha um dos números abaixo — ou, se preferir falar com uma atendente, digite 'atendente':\n\n"
             f"{prompt_atual}"
         )
         return self._salvar_e_responder(
@@ -489,10 +561,10 @@ class MotorConversa:
 
     def _montar_resposta_basica(self, tipo: str) -> str:
         if tipo == "expediente":
-            linhas = ["Nosso horário de funcionamento configurado:"]
+            linhas = [f"Nosso horário de funcionamento no {self.config.salao.nome}:"]
             for dia in DIAS_SEMANA_ORDEM:
                 intervalo = self.config.expediente[dia]
-                rotulo = _NOMES_DIAS[dia].capitalize()
+                rotulo = _NOMES_DIAS_COMPLETOS[dia].capitalize()
                 if intervalo is None:
                     linhas.append(f"- {rotulo}: fechado")
                 else:
@@ -502,15 +574,15 @@ class MotorConversa:
             return "\n".join(linhas)
 
         if tipo == "servicos":
-            linhas = ["Serviços disponíveis para agendamento:"]
+            linhas = ["Estes são os serviços disponíveis para agendamento por aqui:"]
             for srv in self.config.servicos:
                 linhas.append(f"- {_formatar_servico(srv)}")
             return "\n".join(linhas)
 
         # tipo == "preco"
         return (
-            "Os preços ainda não estão disponíveis por aqui no bot. "
-            "Se quiser confirmar valores com a equipe, digite 'humano'."
+            "Os valores ainda não ficam disponíveis por aqui. "
+            "Se quiser confirmar com a equipe, digite 'atendente' para falar com uma pessoa."
         )
 
     # --- Prompts reutilizáveis ---
@@ -534,7 +606,7 @@ class MotorConversa:
         texto = (
             "Qual serviço você gostaria de agendar?\n"
             f"{_formatar_opcoes(opcoes_com_atendente)}\n\n"
-            "Digite o número da opção (ou 'cancelar', 'remarcar', 'humano')."
+            "Digite o número da opção. Se precisar, você também pode digitar 'cancelar' ou 'remarcar'."
         )
         return texto, opcoes_com_atendente
 
@@ -548,7 +620,7 @@ class MotorConversa:
     def _prompt_profissionais(self, servico: ServicoConfig) -> tuple[str, list[OpcaoResposta]]:
         opcoes = self._opcoes_profissionais(servico.id)
         texto = (
-            f"Serviço escolhido: {_formatar_servico(servico)}.\n"
+            f"Ótima escolha: {_formatar_servico(servico)}.\n"
             "Com qual profissional você prefere agendar?\n"
             f"{_formatar_opcoes(opcoes)}"
         )
@@ -579,10 +651,10 @@ class MotorConversa:
     ) -> tuple[str, list[OpcaoResposta]]:
         opcoes = self._opcoes_dias_abertos(agora)
         texto = (
-            f"Profissional: {prof.nome} | Serviço: {servico.nome}.\n"
-            "Para qual dia você deseja agendar?\n"
+            f"{servico.nome} com {prof.nome}.\n"
+            "Qual dia fica melhor para você?\n"
             f"{_formatar_opcoes(opcoes)}\n\n"
-            "Digite o número do dia, uma data (ex.: 20/12) ou data e horário (ex.: 20/12 10:00)."
+            "Digite o número do dia, uma data (ex.: 26/12) ou data e horário (ex.: 26/12 10:00)."
         )
         return texto, opcoes
 
@@ -609,7 +681,7 @@ class MotorConversa:
             f"Horários livres com {prof.nome} em {_formatar_data(data_alvo)} "
             f"para {servico.nome} ({servico.duracao_minutos} min):\n"
             f"{_formatar_opcoes(opcoes)}{extra}\n\n"
-            "Digite o número da opção ou digite outro horário desejado (ex.: 14:00)."
+            "Digite o número da opção ou o horário que você prefere (ex.: 14:00)."
         )
         return texto, opcoes
 
@@ -633,8 +705,8 @@ class MotorConversa:
         ]
         dt = datetime.combine(data_alvo, horario)
         texto = (
-            f"O horário {_formatar_data_hora(dt)} não está disponível com {prof.nome}.\n"
-            "O que você prioriza?\n"
+            f"Esse horário ({_formatar_data_hora(dt)}) já está ocupado na agenda de {prof.nome}.\n"
+            "Como você prefere seguir?\n"
             f"{_formatar_opcoes(opcoes)}"
         )
         return texto, opcoes
@@ -655,7 +727,7 @@ class MotorConversa:
         texto = (
             f"{cabecalho}\n"
             f"{_formatar_opcoes(opcoes)}\n\n"
-            "Digite o número da opção desejada (ou 'menu' para escolher outro dia/serviço)."
+            "Digite o número da opção que preferir (ou 'menu' para começar de novo)."
         )
         return texto, opcoes
 
@@ -671,16 +743,17 @@ class MotorConversa:
             OpcaoResposta(numero=2, id="voltar", label="Escolher outro dia/horário"),
         ]
         nota_remarcacao = (
-            f"\n(Substituindo o agendamento {remarcando_codigo} — ele só será alterado após a confirmação.)"
+            f"\n(Vai substituir o agendamento {remarcando_codigo} — ele só muda depois que você confirmar.)"
             if remarcando_codigo
             else ""
         )
         texto = (
-            "Resumo do agendamento:\n"
+            "Confira os dados do seu agendamento:\n"
             f"- Serviço: {_formatar_servico(servico)}\n"
             f"- Profissional: {prof.nome}\n"
-            f"- Data/Horário: {_formatar_data_hora(inicio)}"
+            f"- Data e horário: {_formatar_data_hora(inicio)}"
             f"{nota_remarcacao}\n\n"
+            "Posso confirmar?\n"
             f"{_formatar_opcoes(opcoes)}"
         )
         return texto, opcoes
@@ -698,7 +771,10 @@ class MotorConversa:
         sessao.estado = "escolhendo_servico"
         sessao.dados = {"erros_consecutivos": 0, "fora_do_fluxo_count": 0}
         prompt, opcoes = self._prompt_servicos()
-        saudacao = f"Olá! Bem-vinda ao {self.config.salao.nome}."
+        saudacao = (
+            f"Olá! Você está falando com o {self.config.salao.nome} 💇‍♀️\n"
+            "Sou a assistente virtual do studio e posso te ajudar a agendar seu horário."
+        )
         partes = [p for p in (prefixo, saudacao, prompt) if p]
         return self._salvar_e_responder(
             sessao,
@@ -779,8 +855,7 @@ class MotorConversa:
                 ultima_mensagem=texto_limpo,
                 agora=agora,
                 mensagem_customizada=(
-                    f"O serviço {servico_escolhido.nome} exige uma avaliação prévia antes de confirmar o horário. "
-                    "Encaminhei seu pedido para uma pessoa do salão falar com você em breve."
+                    f"O serviço {servico_escolhido.nome} precisa de uma avaliação rápida antes de confirmarmos o horário."
                 ),
             )
 
@@ -1340,9 +1415,9 @@ class MotorConversa:
             )
 
         titulo = (
-            f"Remarcação confirmada! (Substituiu o código {remarcando_codigo})"
+            f"✨ Remarcação confirmada! (Substituiu o código {remarcando_codigo})"
             if remarcando_codigo
-            else "Agendamento confirmado!"
+            else "✨ Agendamento confirmado!"
         )
 
         sessao.estado = "inicio"
@@ -1352,9 +1427,9 @@ class MotorConversa:
             f"- Código: {agendamento.codigo}\n"
             f"- Serviço: {_formatar_servico(servico)}\n"
             f"- Profissional: {prof.nome}\n"
-            f"- Data/Horário: {_formatar_data_hora(agendamento.inicio)}\n\n"
-            "A recepção do salão já foi avisada. "
-            "Se precisar cancelar ou remarcar depois, basta digitar 'cancelar' ou 'remarcar'."
+            f"- Data e horário: {_formatar_data_hora(agendamento.inicio)}\n\n"
+            f"A recepção do {self.config.salao.nome} já foi avisada. "
+            "Se precisar alterar depois, é só digitar 'cancelar' ou 'remarcar' por aqui."
         )
         return self._salvar_e_responder(
             sessao,
@@ -1534,7 +1609,7 @@ class MotorConversa:
                 agora,
                 texto=(
                     f"Agendamento {cancelado.codigo} cancelado com sucesso e horário liberado na agenda.\n"
-                    "Quando quiser marcar novamente, é só mandar uma mensagem."
+                    "Quando quiser marcar um novo horário, é só mandar uma mensagem."
                 ),
             )
 
@@ -1544,7 +1619,7 @@ class MotorConversa:
             return self._salvar_e_responder(
                 sessao,
                 agora,
-                texto=f"Tudo certo! O agendamento {codigo} foi mantido.",
+                texto=f"Tudo certo! Seu agendamento {codigo} continua confirmado.",
             )
 
         opcoes = [
@@ -1575,8 +1650,7 @@ class MotorConversa:
                 ultima_mensagem=texto_limpo,
                 agora=agora,
                 mensagem_customizada=(
-                    f"Encaminhei seu pedido de cancelamento do agendamento {codigo} para uma pessoa do salão. "
-                    "Alguém da equipe vai te responder em breve."
+                    f"Passei seu pedido de cancelamento do agendamento {codigo} para a nossa equipe."
                 ),
             )
 

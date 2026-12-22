@@ -249,7 +249,8 @@ def registrar_rotas_vonage_sandbox(
                 content={"status": "ok", "processadas": 0, "duplicadas": 1},
             )
 
-        cliente_vonage.enviar_texto(remetente, resposta.texto)
+        if resposta.texto.strip():
+            cliente_vonage.enviar_texto(remetente, resposta.texto)
         return JSONResponse(
             status_code=200,
             content={"status": "ok", "processadas": 1, "duplicadas": 0},

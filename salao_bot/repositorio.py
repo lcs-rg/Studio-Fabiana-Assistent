@@ -344,7 +344,7 @@ class RepositorioSQLite:
 
         atualizado_em = datetime.fromisoformat(row["atualizado_em"])
         expirou = (
-            row["estado"] != "inicio"
+            row["estado"] not in {"inicio", "aguardando_humano"}
             and (ref_agora - atualizado_em) > timedelta(minutes=expiracao_minutos)
         )
         if expirou:

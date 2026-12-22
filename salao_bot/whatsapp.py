@@ -657,6 +657,10 @@ def registrar_rotas_webhook(
                 duplicadas += 1
                 continue
 
+            if not resposta.texto.strip():
+                processadas += 1
+                continue
+
             payload_saida = montar_payload_whatsapp(msg.telefone, resposta)
             cliente_whatsapp.enviar_payload(payload_saida)
             processadas += 1
