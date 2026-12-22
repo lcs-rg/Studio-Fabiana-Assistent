@@ -112,6 +112,46 @@ class OutboxCalendarioItem(BaseModel):
     atualizado_em: datetime
 
 
+class ProfissionalRegistro(BaseModel):
+    """Profissional persistida no SQLite (Etapa 11 — YAML vira semente)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str
+    nome: str
+    servicos: list[str]
+    folgas: list[str]
+    almoco_inicio: str
+    almoco_fim: str
+    ativa: bool = True
+    google_email: str | None = None
+    google_calendar_id: str | None = None
+    refresh_token_enc: str | None = None
+    conexao_quebrada: bool = False
+    convite_token_hash: str | None = None
+    convite_expira_em: datetime | None = None
+    convite_usado_em: datetime | None = None
+    criado_em: datetime
+    atualizado_em: datetime
+
+    def para_config(self) -> Any:
+        from datetime import time as dt_time
+
+        from salao_bot.config import IntervaloHorario, ProfissionalConfig
+
+        return ProfissionalConfig(
+            id=self.id,
+            nome=self.nome,
+            servicos=list(self.servicos),
+            folgas=list(self.folgas),  # type: ignore[arg-type]
+            almoco=IntervaloHorario(
+                inicio=dt_time.fromisoformat(self.almoco_inicio),
+                fim=dt_time.fromisoformat(self.almoco_fim),
+            ),
+            google_calendar_id=self.google_calendar_id,
+        )
+
+
 def _normalizar_naive(dt: datetime) -> datetime:
     return dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
 
@@ -265,6 +305,34 @@ class RepositorioSQLite:
                 """
                 CREATE INDEX IF NOT EXISTS idx_calendario_outbox_status
                     ON calendario_outbox (status, id)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS profissionais (
+                    id TEXT PRIMARY KEY,
+                    nome TEXT NOT NULL,
+                    servicos_json TEXT NOT NULL,
+                    folgas_json TEXT NOT NULL,
+                    almoco_inicio TEXT NOT NULL,
+                    almoco_fim TEXT NOT NULL,
+                    ativa INTEGER NOT NULL DEFAULT 1,
+                    google_email TEXT,
+                    google_calendar_id TEXT,
+                    refresh_token_enc TEXT,
+                    conexao_quebrada INTEGER NOT NULL DEFAULT 0,
+                    convite_token_hash TEXT,
+                    convite_expira_em TEXT,
+                    convite_usado_em TEXT,
+                    criado_em TEXT NOT NULL,
+                    atualizado_em TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_profissionais_convite_hash
+                    ON profissionais (convite_token_hash)
                 """
             )
 
@@ -1046,3 +1114,346 @@ class RepositorioSQLite:
                 """,
                 (erro[:500], ref_agora.isoformat(), item_id),
             )
+
+    # --- Profissionais no banco (Etapa 11 — YAML vira semente) ---
+
+    @staticmethod
+    def _row_para_profissional(r: sqlite3.Row) -> ProfissionalRegistro:
+        return ProfissionalRegistro(
+            id=str(r["id"]),
+            nome=str(r["nome"]),
+            servicos=json.loads(r["servicos_json"]),
+            folgas=json.loads(r["folgas_json"]),
+            almoco_inicio=str(r["almoco_inicio"]),
+            almoco_fim=str(r["almoco_fim"]),
+            ativa=bool(r["ativa"]),
+            google_email=r["google_email"],
+            google_calendar_id=r["google_calendar_id"],
+            refresh_token_enc=r["refresh_token_enc"],
+            conexao_quebrada=bool(r["conexao_quebrada"]),
+            convite_token_hash=r["convite_token_hash"],
+            convite_expira_em=(
+                datetime.fromisoformat(r["convite_expira_em"])
+                if r["convite_expira_em"]
+                else None
+            ),
+            convite_usado_em=(
+                datetime.fromisoformat(r["convite_usado_em"])
+                if r["convite_usado_em"]
+                else None
+            ),
+            criado_em=datetime.fromisoformat(r["criado_em"]),
+            atualizado_em=datetime.fromisoformat(r["atualizado_em"]),
+        )
+
+    def semear_profissionais_se_vazio(
+        self,
+        config: ConfigSalao,
+        *,
+        agora: datetime | None = None,
+    ) -> int:
+        """Na primeira subida (tabela vazia), semeia as profissionais do `salao.yaml`."""
+        ref_agora = _normalizar_naive(agora or datetime.now())
+        with self._transacao_imediata():
+            row = self._conn.execute("SELECT COUNT(*) AS total FROM profissionais").fetchone()
+            if int(row["total"]) > 0:
+                return 0
+            inseridas = 0
+            for prof in config.profissionais:
+                self._conn.execute(
+                    """
+                    INSERT INTO profissionais (
+                        id, nome, servicos_json, folgas_json,
+                        almoco_inicio, almoco_fim, ativa,
+                        google_email, google_calendar_id, refresh_token_enc,
+                        conexao_quebrada, convite_token_hash, convite_expira_em,
+                        convite_usado_em, criado_em, atualizado_em
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, ?, NULL, 0, NULL, NULL, NULL, ?, ?)
+                    """,
+                    (
+                        prof.id,
+                        prof.nome,
+                        json.dumps(list(prof.servicos), ensure_ascii=False),
+                        json.dumps(list(prof.folgas), ensure_ascii=False),
+                        prof.almoco.inicio.strftime("%H:%M"),
+                        prof.almoco.fim.strftime("%H:%M"),
+                        prof.google_calendar_id,
+                        ref_agora.isoformat(),
+                        ref_agora.isoformat(),
+                    ),
+                )
+                inseridas += 1
+            return inseridas
+
+    def listar_profissionais(
+        self,
+        *,
+        apenas_ativas: bool = False,
+    ) -> list[ProfissionalRegistro]:
+        where = "WHERE ativa = 1" if apenas_ativas else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM profissionais {where} ORDER BY rowid ASC",
+            ).fetchall()
+        return [self._row_para_profissional(r) for r in rows]
+
+    def obter_profissional(self, profissional_id: str) -> ProfissionalRegistro | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM profissionais WHERE id = ?",
+                (profissional_id,),
+            ).fetchone()
+        return self._row_para_profissional(row) if row is not None else None
+
+    def criar_profissional(
+        self,
+        *,
+        profissional_id: str,
+        nome: str,
+        servicos: list[str],
+        folgas: list[str],
+        almoco_inicio: str,
+        almoco_fim: str,
+        agora: datetime,
+    ) -> ProfissionalRegistro:
+        ref_agora = _normalizar_naive(agora)
+        with self._transacao_imediata():
+            self._conn.execute(
+                """
+                INSERT INTO profissionais (
+                    id, nome, servicos_json, folgas_json,
+                    almoco_inicio, almoco_fim, ativa,
+                    google_email, google_calendar_id, refresh_token_enc,
+                    conexao_quebrada, convite_token_hash, convite_expira_em,
+                    convite_usado_em, criado_em, atualizado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, NULL, NULL, 0, NULL, NULL, NULL, ?, ?)
+                """,
+                (
+                    profissional_id,
+                    nome,
+                    json.dumps(servicos, ensure_ascii=False),
+                    json.dumps(folgas, ensure_ascii=False),
+                    almoco_inicio,
+                    almoco_fim,
+                    ref_agora.isoformat(),
+                    ref_agora.isoformat(),
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM profissionais WHERE id = ?",
+                (profissional_id,),
+            ).fetchone()
+        return self._row_para_profissional(row)
+
+    def atualizar_profissional(
+        self,
+        profissional_id: str,
+        *,
+        nome: str,
+        servicos: list[str],
+        folgas: list[str],
+        almoco_inicio: str,
+        almoco_fim: str,
+        agora: datetime,
+    ) -> ProfissionalRegistro | None:
+        ref_agora = _normalizar_naive(agora)
+        with self._transacao_imediata():
+            cur = self._conn.execute(
+                """
+                UPDATE profissionais
+                SET nome = ?,
+                    servicos_json = ?,
+                    folgas_json = ?,
+                    almoco_inicio = ?,
+                    almoco_fim = ?,
+                    atualizado_em = ?
+                WHERE id = ?
+                """,
+                (
+                    nome,
+                    json.dumps(servicos, ensure_ascii=False),
+                    json.dumps(folgas, ensure_ascii=False),
+                    almoco_inicio,
+                    almoco_fim,
+                    ref_agora.isoformat(),
+                    profissional_id,
+                ),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM profissionais WHERE id = ?",
+                (profissional_id,),
+            ).fetchone()
+        return self._row_para_profissional(row)
+
+    def desativar_profissional(
+        self,
+        profissional_id: str,
+        agora: datetime,
+    ) -> ProfissionalRegistro | None:
+        """Desativa a profissional e revoga acesso/tokens Google armazenados."""
+        ref_agora = _normalizar_naive(agora)
+        with self._transacao_imediata():
+            cur = self._conn.execute(
+                """
+                UPDATE profissionais
+                SET ativa = 0,
+                    google_email = NULL,
+                    google_calendar_id = NULL,
+                    refresh_token_enc = NULL,
+                    conexao_quebrada = 0,
+                    convite_token_hash = NULL,
+                    convite_expira_em = NULL,
+                    atualizado_em = ?
+                WHERE id = ?
+                """,
+                (ref_agora.isoformat(), profissional_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM profissionais WHERE id = ?",
+                (profissional_id,),
+            ).fetchone()
+        return self._row_para_profissional(row)
+
+    def reativar_profissional(
+        self,
+        profissional_id: str,
+        agora: datetime,
+    ) -> ProfissionalRegistro | None:
+        ref_agora = _normalizar_naive(agora)
+        with self._transacao_imediata():
+            cur = self._conn.execute(
+                """
+                UPDATE profissionais
+                SET ativa = 1,
+                    atualizado_em = ?
+                WHERE id = ?
+                """,
+                (ref_agora.isoformat(), profissional_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM profissionais WHERE id = ?",
+                (profissional_id,),
+            ).fetchone()
+        return self._row_para_profissional(row)
+
+    def salvar_convite_profissional(
+        self,
+        profissional_id: str,
+        *,
+        token_hash: str,
+        expira_em: datetime,
+        agora: datetime,
+    ) -> bool:
+        ref_agora = _normalizar_naive(agora)
+        ref_expira = _normalizar_naive(expira_em)
+        with self._transacao_imediata():
+            cur = self._conn.execute(
+                """
+                UPDATE profissionais
+                SET convite_token_hash = ?,
+                    convite_expira_em = ?,
+                    convite_usado_em = NULL,
+                    atualizado_em = ?
+                WHERE id = ? AND ativa = 1
+                """,
+                (token_hash, ref_expira.isoformat(), ref_agora.isoformat(), profissional_id),
+            )
+            return cur.rowcount == 1
+
+    def obter_profissional_por_convite_hash(
+        self,
+        token_hash: str,
+    ) -> ProfissionalRegistro | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM profissionais WHERE convite_token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+        return self._row_para_profissional(row) if row is not None else None
+
+    def concluir_conexao_google_profissional(
+        self,
+        profissional_id: str,
+        *,
+        google_email: str,
+        google_calendar_id: str,
+        refresh_token_enc: str,
+        agora: datetime,
+    ) -> ProfissionalRegistro | None:
+        ref_agora = _normalizar_naive(agora)
+        with self._transacao_imediata():
+            cur = self._conn.execute(
+                """
+                UPDATE profissionais
+                SET google_email = ?,
+                    google_calendar_id = ?,
+                    refresh_token_enc = ?,
+                    conexao_quebrada = 0,
+                    convite_usado_em = ?,
+                    atualizado_em = ?
+                WHERE id = ? AND ativa = 1
+                """,
+                (
+                    google_email,
+                    google_calendar_id,
+                    refresh_token_enc,
+                    ref_agora.isoformat(),
+                    ref_agora.isoformat(),
+                    profissional_id,
+                ),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM profissionais WHERE id = ?",
+                (profissional_id,),
+            ).fetchone()
+        return self._row_para_profissional(row)
+
+    def marcar_conexao_google_quebrada(
+        self,
+        profissional_id: str,
+        agora: datetime,
+    ) -> None:
+        ref_agora = _normalizar_naive(agora)
+        with self._transacao_imediata():
+            self._conn.execute(
+                """
+                UPDATE profissionais
+                SET conexao_quebrada = 1,
+                    atualizado_em = ?
+                WHERE id = ?
+                """,
+                (ref_agora.isoformat(), profissional_id),
+            )
+
+    def config_efetiva(self, config_base: ConfigSalao) -> ConfigSalao:
+        """Retorna `ConfigSalao` usando as profissionais ativas do banco (ou fallback do YAML)."""
+        ativas = self.listar_profissionais(apenas_ativas=True)
+        if not ativas:
+            # Se a tabela ainda está vazia (não semeada), usa config_base;
+            # se há profissionais no banco mas todas desativadas, retorna lista vazia via model_construct.
+            todas = self.listar_profissionais(apenas_ativas=False)
+            if not todas:
+                return config_base
+            return ConfigSalao.model_construct(
+                salao=config_base.salao,
+                regras=config_base.regras,
+                expediente=config_base.expediente,
+                servicos=config_base.servicos,
+                profissionais=[],
+            )
+        profs_cfg = [p.para_config() for p in ativas]
+        return ConfigSalao.model_construct(
+            salao=config_base.salao,
+            regras=config_base.regras,
+            expediente=config_base.expediente,
+            servicos=config_base.servicos,
+            profissionais=profs_cfg,
+        )

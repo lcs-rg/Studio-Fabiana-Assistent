@@ -236,11 +236,22 @@ class MotorConversa:
         notificador: NotificadorRecepcao | None = None,
         sincronizador_calendario: Any | None = None,
     ) -> None:
-        self.config = config
+        self._config_base = config
         self.repo = repositorio
+        self.repo.semear_profissionais_se_vazio(config)
         self.expiracao_sessao_minutos = expiracao_sessao_minutos
         self.notificador: NotificadorRecepcao = notificador or NotificadorLogPainel()
         self.sincronizador_calendario = sincronizador_calendario
+
+    @property
+    def config(self) -> ConfigSalao:
+        return self.repo.config_efetiva(self._config_base)
+
+    def _obter_profissional_qualquer(self, profissional_id: str) -> ProfissionalConfig:
+        reg = self.repo.obter_profissional(profissional_id)
+        if reg is not None:
+            return reg.para_config()
+        return self._config_base.obter_profissional(profissional_id)
 
     def processar_mensagem(
         self,

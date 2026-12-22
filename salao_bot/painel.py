@@ -14,11 +14,28 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlencode
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from salao_bot.config import ConfigSalao, carregar_config_salao, dia_semana_de_data
 from salao_bot.conversa import agora_no_fuso_salao
+from salao_bot.google_oauth import (
+    ClienteGoogleOAuth,
+    ClienteGoogleOAuthHTTP,
+    ConfigGoogleOAuth,
+    CriptografiaTokens,
+    GerenciadorSessaoCookie,
+    obter_config_google_oauth_env,
+    obter_criptografia_tokens_env,
+    obter_manager_emails_env,
+    obter_session_secret_env,
+)
+from salao_bot.painel_google import (
+    _pagina_simples_html,
+    registrar_rotas_google_e_equipe,
+    renderizar_secao_equipe_html,
+    verificar_acesso_gerente,
+)
 from salao_bot.repositorio import AgendamentoRegistro, RepositorioSQLite
 
 _PLACEHOLDERS_TOKEN = {
@@ -73,9 +90,18 @@ def _formatar_data_extenso(data_alvo: date) -> str:
     return f"{_NOMES_DIAS_COMPLETOS[dia_sigla]}, {data_alvo.strftime('%d/%m/%Y')}"
 
 
-def _url_painel(token: str, data_alvo: date, **extras: str) -> str:
-    params = {"token": token, "data": data_alvo.isoformat(), **extras}
+def _url_painel(token: str | None, data_alvo: date, **extras: str) -> str:
+    params: dict[str, str] = {"data": data_alvo.isoformat(), **extras}
+    if token:
+        params["token"] = token
     return f"/painel?{urlencode(params)}"
+
+
+def _qs_acao(token: str | None, data_alvo: date) -> str:
+    params: dict[str, str] = {"data": data_alvo.isoformat()}
+    if token:
+        params["token"] = token
+    return urlencode(params)
 
 
 def _renderizar_html_painel(
@@ -83,18 +109,21 @@ def _renderizar_html_painel(
     config: ConfigSalao,
     repo: RepositorioSQLite,
     data_alvo: date,
-    token: str,
+    token: str | None,
     hoje: date,
     aviso: str | None = None,
     codigo_aviso: str | None = None,
+    convite_link: str | None = None,
+    oauth_ativo: bool = False,
 ) -> str:
+    config_ativa = repo.config_efetiva(config)
     dia_sigla = dia_semana_de_data(data_alvo)
-    expediente_dia = config.expediente[dia_sigla]
+    expediente_dia = config_ativa.expediente[dia_sigla]
     agendamentos_dia = repo.listar_agendamentos_do_dia(data_alvo)
     handoffs_pendentes = repo.listar_handoffs(apenas_pendentes=True)
     notificacoes_recentes = repo.listar_notificacoes(limite=8)
 
-    por_prof: dict[str, list[AgendamentoRegistro]] = {p.id: [] for p in config.profissionais}
+    por_prof: dict[str, list[AgendamentoRegistro]] = {p.id: [] for p in config_ativa.profissionais}
     for ag in agendamentos_dia:
         por_prof.setdefault(ag.profissional_id, []).append(ag)
 
@@ -114,6 +143,21 @@ def _renderizar_html_painel(
             '<div class="alerta alerta-ok" role="status">'
             "Pedido de atendimento humano marcado como atendido.</div>"
         )
+    elif aviso == "prof_criada":
+        banner_aviso = (
+            '<div class="alerta alerta-ok" role="status">'
+            "Nova profissional cadastrada e já disponível para agendamentos.</div>"
+        )
+    elif aviso == "prof_desativada":
+        banner_aviso = (
+            '<div class="alerta alerta-ok" role="status">'
+            "Profissional desativada e acesso ao Google Agenda revogado.</div>"
+        )
+    elif aviso == "prof_reativada":
+        banner_aviso = (
+            '<div class="alerta alerta-ok" role="status">'
+            "Profissional reativada na agenda.</div>"
+        )
 
     # Bloco de handoffs pendentes em destaque
     if handoffs_pendentes:
@@ -121,7 +165,7 @@ def _renderizar_html_painel(
         for h in handoffs_pendentes:
             motivo_legivel = _MOTIVOS_HANDOFF_LEGIVEIS.get(h.motivo, h.motivo)
             hora_h = h.criado_em.strftime("%d/%m às %H:%M")
-            action_url = f"/painel/handoff/{h.id}/resolver?{urlencode({'token': token, 'data': data_alvo.isoformat()})}"
+            action_url = f"/painel/handoff/{h.id}/resolver?{_qs_acao(token, data_alvo)}"
             itens_handoff.append(
                 f"""
                 <div class="handoff-item">
@@ -150,9 +194,9 @@ def _renderizar_html_painel(
         </section>
         """
 
-    # Blocos por profissional
+    # Blocos por profissional (ativas do banco)
     blocos_prof = []
-    for prof in config.profissionais:
+    for prof in config_ativa.profissionais:
         ags_prof = por_prof.get(prof.id, [])
         confirmados = [a for a in ags_prof if a.status == "confirmado"]
         cancelados = [a for a in ags_prof if a.status == "cancelado"]
@@ -172,9 +216,9 @@ def _renderizar_html_painel(
             itens_html.append('<p class="vazio">Nenhum horário marcado para este dia.</p>')
         else:
             for ag in confirmados:
-                srv = config.obter_servico(ag.servico_id)
+                srv = config_ativa.obter_servico(ag.servico_id)
                 fim_ag = ag.inicio + timedelta(minutes=ag.duracao_minutos)
-                cancel_url = f"/painel/cancelar/{ag.codigo}?{urlencode({'token': token, 'data': data_alvo.isoformat()})}"
+                cancel_url = f"/painel/cancelar/{ag.codigo}?{_qs_acao(token, data_alvo)}"
                 itens_html.append(
                     f"""
                     <div class="agendamento" data-codigo="{html.escape(ag.codigo)}">
@@ -397,6 +441,14 @@ def _renderizar_html_painel(
     </section>
 
     {secao_notif}
+    {renderizar_secao_equipe_html(
+        config=config_ativa,
+        profissionais=repo.listar_profissionais(apenas_ativas=False),
+        data_alvo=data_alvo,
+        token_query=token,
+        link_convite_gerado=convite_link,
+        oauth_ativo=oauth_ativo,
+    )}
   </main>
 </body>
 </html>
@@ -411,17 +463,72 @@ def criar_app_painel(
     caminho_config: str | Path = "salao.yaml",
     caminho_banco: str | Path = "salao_bot.db",
     sincronizador_calendario: object | None = None,
+    config_oauth: ConfigGoogleOAuth | None = None,
+    cliente_oauth: ClienteGoogleOAuth | None = None,
+    session_secret: str | None = None,
+    manager_emails: set[str] | None = None,
+    criptografia: CriptografiaTokens | None = None,
+    relogio: object | None = None,
 ) -> FastAPI:
-    """Cria a aplicação FastAPI do painel do dia (Etapa 3)."""
+    """Cria a aplicação FastAPI do painel do dia (Etapas 3 e 11)."""
     cfg = config or carregar_config_salao(caminho_config)
     repo = repositorio or RepositorioSQLite(caminho_banco)
-    token_esperado = panel_token if panel_token is not None else obter_token_painel_env()
-    if not token_esperado or token_esperado.strip().lower() in _PLACEHOLDERS_TOKEN:
-        raise RuntimeError("Token do painel inválido ou placeholder.")
+    repo.semear_profissionais_se_vazio(cfg)
 
-    app = FastAPI(title="Painel do Dia — Salão (MVP)", docs_url=None, redoc_url=None)
+    cfg_oauth = config_oauth if config_oauth is not None else obter_config_google_oauth_env()
+    cli_oauth = (
+        cliente_oauth
+        if cliente_oauth is not None
+        else (ClienteGoogleOAuthHTTP(cfg_oauth) if cfg_oauth is not None else None)
+    )
+    oauth_ativo = cli_oauth is not None
+
+    secret_sessao = session_secret if session_secret is not None else obter_session_secret_env()
+    sessao_mgr = (
+        GerenciadorSessaoCookie(secret_sessao)
+        if (oauth_ativo and secret_sessao)
+        else None
+    )
+    emails_gerentes = (
+        {e.strip().lower() for e in manager_emails if e.strip()}
+        if manager_emails is not None
+        else obter_manager_emails_env()
+    )
+    cripto = criptografia if criptografia is not None else obter_criptografia_tokens_env()
+
+    # PANEL_TOKEN é obrigatório quando Google OAuth não está ativo;
+    # com Google OAuth ativo, funciona apenas como fallback de emergência se definido.
+    if panel_token is not None:
+        token_esperado: str | None = panel_token
+        if not token_esperado or token_esperado.strip().lower() in _PLACEHOLDERS_TOKEN:
+            raise RuntimeError("Token do painel inválido ou placeholder.")
+    else:
+        bruto_env = os.environ.get("PANEL_TOKEN", "").strip()
+        if bruto_env and bruto_env.lower() not in _PLACEHOLDERS_TOKEN:
+            token_esperado = bruto_env
+        elif oauth_ativo and sessao_mgr is not None:
+            token_esperado = None
+        else:
+            token_esperado = obter_token_painel_env()
+
+    app = FastAPI(title=f"Painel do Dia — {cfg.salao.nome}", docs_url=None, redoc_url=None)
     app.state.config = cfg
     app.state.repo = repo
+
+    def _exigir_acesso_gerente(request: Request, token: str | None) -> tuple[str | None, str | None]:
+        ok, email, tok = verificar_acesso_gerente(
+            request=request,
+            token_query=token,
+            panel_token_esperado=token_esperado,
+            sessao_mgr=sessao_mgr,
+            manager_emails=emails_gerentes,
+        )
+        if not ok:
+            raise HTTPException(
+                status_code=401,
+                detail="Acesso não autorizado. Entre com Google ou use o link completo com o token do painel.",
+            )
+        return email, tok
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -429,24 +536,65 @@ def criar_app_painel(
 
     @app.get("/")
     def raiz(
+        request: Request,
         token: str | None = Query(default=None),
         data: str | None = Query(default=None),
-    ) -> RedirectResponse:
-        _validar_token(token, token_esperado)
+    ):
+        ok, _email, tok = verificar_acesso_gerente(
+            request=request,
+            token_query=token,
+            panel_token_esperado=token_esperado,
+            sessao_mgr=sessao_mgr,
+            manager_emails=emails_gerentes,
+        )
+        if not ok:
+            if oauth_ativo and sessao_mgr is not None:
+                return RedirectResponse(url="/login", status_code=302)
+            raise HTTPException(
+                status_code=401,
+                detail="Acesso não autorizado. Use o link completo com o token do painel.",
+            )
         destino_data = data or agora_no_fuso_salao(cfg).date().isoformat()
+        params = {"data": destino_data}
+        if tok:
+            params["token"] = tok
         return RedirectResponse(
-            url=f"/painel?{urlencode({'token': token, 'data': destino_data})}",
+            url=f"/painel?{urlencode(params)}",
             status_code=302,
         )
 
     @app.get("/painel", response_class=HTMLResponse)
     def ver_painel(
+        request: Request,
         token: str | None = Query(default=None),
         data: str | None = Query(default=None),
         aviso: str | None = Query(default=None),
         codigo: str | None = Query(default=None),
+        convite_link: str | None = Query(default=None),
     ) -> HTMLResponse:
-        _validar_token(token, token_esperado)
+        ok, _email, tok_usado = verificar_acesso_gerente(
+            request=request,
+            token_query=token,
+            panel_token_esperado=token_esperado,
+            sessao_mgr=sessao_mgr,
+            manager_emails=emails_gerentes,
+        )
+        if not ok:
+            if oauth_ativo and sessao_mgr is not None:
+                return HTMLResponse(
+                    _pagina_simples_html(
+                        f"Entrar — {cfg.salao.nome}",
+                        f"<h1>Painel de gerência — {html.escape(cfg.salao.nome)}</h1>"
+                        "<p>Acesso restrito às gerentes autorizadas.</p>"
+                        '<a class="btn-google" href="/auth/google/login">Entrar com Google</a>',
+                    ),
+                    status_code=401,
+                )
+            raise HTTPException(
+                status_code=401,
+                detail="Acesso não autorizado. Use o link completo com o token do painel.",
+            )
+
         hoje = agora_no_fuso_salao(cfg).date()
         if data:
             try:
@@ -463,20 +611,23 @@ def criar_app_painel(
             config=cfg,
             repo=repo,
             data_alvo=data_alvo,
-            token=token_esperado,
+            token=tok_usado,
             hoje=hoje,
             aviso=aviso,
             codigo_aviso=codigo,
+            convite_link=convite_link,
+            oauth_ativo=oauth_ativo and sessao_mgr is not None,
         )
         return HTMLResponse(content=conteudo, status_code=200)
 
     @app.post("/painel/cancelar/{codigo}")
     def cancelar_pelo_salao(
         codigo: str,
+        request: Request,
         token: str | None = Query(default=None),
         data: str | None = Query(default=None),
     ) -> RedirectResponse:
-        _validar_token(token, token_esperado)
+        _, tok_usado = _exigir_acesso_gerente(request, token)
         agora = agora_no_fuso_salao(cfg)
         ag = repo.cancelar_agendamento(codigo, agora, origem="salao")
         if ag is None:
@@ -487,7 +638,7 @@ def criar_app_painel(
         data_alvo = date.fromisoformat(data) if data else ag.inicio.date()
         return RedirectResponse(
             url=_url_painel(
-                token_esperado,
+                tok_usado,
                 data_alvo,
                 aviso="cancelado",
                 codigo=ag.codigo,
@@ -498,17 +649,31 @@ def criar_app_painel(
     @app.post("/painel/handoff/{handoff_id}/resolver")
     def resolver_handoff(
         handoff_id: int,
+        request: Request,
         token: str | None = Query(default=None),
         data: str | None = Query(default=None),
     ) -> RedirectResponse:
-        _validar_token(token, token_esperado)
+        _, tok_usado = _exigir_acesso_gerente(request, token)
         if not repo.resolver_handoff(handoff_id):
             raise HTTPException(status_code=404, detail="Pedido pendente não encontrado.")
 
         data_alvo = date.fromisoformat(data) if data else agora_no_fuso_salao(cfg).date()
         return RedirectResponse(
-            url=_url_painel(token_esperado, data_alvo, aviso="handoff_resolvido"),
+            url=_url_painel(tok_usado, data_alvo, aviso="handoff_resolvido"),
             status_code=303,
         )
+
+    registrar_rotas_google_e_equipe(
+        app,
+        config=cfg,
+        repo=repo,
+        panel_token_esperado=token_esperado,
+        config_oauth=cfg_oauth,
+        cliente_oauth=cli_oauth,
+        sessao_mgr=sessao_mgr,
+        manager_emails=emails_gerentes,
+        criptografia=cripto,
+        relogio=relogio,  # type: ignore[arg-type]
+    )
 
     return app

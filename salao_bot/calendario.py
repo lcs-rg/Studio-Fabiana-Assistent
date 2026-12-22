@@ -73,6 +73,7 @@ class EventoAgenda(BaseModel):
     fim: datetime
     fuso_horario: str
     codigo_substituido: str | None = None
+    profissional_id: str | None = None
 
 
 def _b64url(data: bytes) -> str:
@@ -374,6 +375,188 @@ class EspelhoGoogleCalendar(EspelhoAgenda):
         self.cliente.deletar_evento(calendar_id, event_id)
 
 
+class ClienteGoogleCalendarBearer(ClienteGoogleCalendar):
+    """Cliente HTTP da Google Calendar API v3 usando um `access_token` OAuth da funcionária."""
+
+    def __init__(
+        self,
+        access_token: str,
+        *,
+        timeout: float = 15.0,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        self._access_token = access_token
+        self._timeout = timeout
+        self._http_client = http_client
+
+    def _requisitar(
+        self,
+        metodo: str,
+        caminho: str,
+        *,
+        corpo: dict[str, Any] | None = None,
+        ignorar_404_410: bool = False,
+    ) -> dict[str, Any]:
+        proprio = self._http_client is None
+        client = self._http_client or httpx.Client(timeout=self._timeout)
+        try:
+            resp = client.request(
+                metodo,
+                f"{GOOGLE_CALENDAR_API_BASE}{caminho}",
+                headers={
+                    "Authorization": f"Bearer {self._access_token}",
+                    "Content-Type": "application/json",
+                },
+                json=corpo,
+            )
+            if ignorar_404_410 and resp.status_code in (404, 410):
+                return {}
+            if resp.status_code >= 400:
+                raise GoogleCalendarError(
+                    _sanitizar_segredos(
+                        f"Erro Google Calendar API HTTP {resp.status_code}: {resp.text}",
+                        self._access_token,
+                    ),
+                    http_status=resp.status_code,
+                )
+            return resp.json() if resp.content else {}
+        except httpx.HTTPError as exc:
+            raise GoogleCalendarError(
+                _sanitizar_segredos(
+                    f"Falha de rede na Google Calendar API: {exc}",
+                    self._access_token,
+                )
+            ) from None
+        finally:
+            if proprio:
+                client.close()
+
+    def inserir_evento(self, calendar_id: str, corpo: dict[str, Any]) -> str:
+        cal_enc = quote(calendar_id, safe="")
+        data = self._requisitar("POST", f"/calendars/{cal_enc}/events", corpo=corpo)
+        event_id = str(data.get("id") or "").strip()
+        if not event_id:
+            raise GoogleCalendarError("Google Calendar API não retornou id do evento criado.")
+        return event_id
+
+    def atualizar_evento(self, calendar_id: str, event_id: str, corpo: dict[str, Any]) -> str:
+        cal_enc = quote(calendar_id, safe="")
+        ev_enc = quote(event_id, safe="")
+        data = self._requisitar("PUT", f"/calendars/{cal_enc}/events/{ev_enc}", corpo=corpo)
+        return str(data.get("id") or event_id)
+
+    def deletar_evento(self, calendar_id: str, event_id: str) -> None:
+        cal_enc = quote(calendar_id, safe="")
+        ev_enc = quote(event_id, safe="")
+        self._requisitar("DELETE", f"/calendars/{cal_enc}/events/{ev_enc}", ignorar_404_410=True)
+
+
+class EspelhoGoogleCalendarPorProfissional(EspelhoAgenda):
+    """Espelho por funcionária usando o `refresh_token` criptografado dela (Etapa 11).
+
+    - Sem conexão ativa para a profissional: no-op silencioso (não bloqueia agendamento).
+    - Em falha de renovação/revogação (400/401/403): marca a profissional como
+      `conexao_quebrada=True` no banco para a gerência gerar novo convite.
+    """
+
+    def __init__(
+        self,
+        repositorio: RepositorioSQLite,
+        cliente_oauth: Any,
+        criptografia: Any,
+        *,
+        fabrica_cliente_eventos: Any | None = None,
+    ) -> None:
+        self.repo = repositorio
+        self.cliente_oauth = cliente_oauth
+        self.criptografia = criptografia
+        self._fabrica_cliente = fabrica_cliente_eventos or (
+            lambda access_token: ClienteGoogleCalendarBearer(access_token)
+        )
+        self._cache_tokens: dict[str, tuple[str, float]] = {}
+
+    def _localizar_profissional_por_calendar(
+        self,
+        calendar_id: str,
+        profissional_id: str | None = None,
+    ):
+        if profissional_id:
+            prof = self.repo.obter_profissional(profissional_id)
+            if prof is not None:
+                return prof
+        for p in self.repo.listar_profissionais(apenas_ativas=False):
+            if p.google_calendar_id == calendar_id:
+                return p
+        return None
+
+    def _obter_cliente_para_profissional(
+        self,
+        calendar_id: str,
+        profissional_id: str | None = None,
+    ) -> tuple[str, ClienteGoogleCalendar] | None:
+        from salao_bot.google_oauth import ErroCriptografiaToken, ErroGoogleOAuth
+
+        prof = self._localizar_profissional_por_calendar(calendar_id, profissional_id)
+        if prof is None or not prof.ativa or not prof.refresh_token_enc or not prof.google_calendar_id:
+            return None
+
+        agora_epoch = time.time()
+        cached = self._cache_tokens.get(prof.id)
+        if cached and agora_epoch < cached[1] - 60:
+            return prof.id, self._fabrica_cliente(cached[0])
+
+        try:
+            refresh_token = self.criptografia.descriptografar(prof.refresh_token_enc)
+            access_token, expires_in = self.cliente_oauth.renovar_access_token(
+                refresh_token=refresh_token
+            )
+        except (ErroGoogleOAuth, ErroCriptografiaToken) as exc:
+            self._cache_tokens.pop(prof.id, None)
+            self.repo.marcar_conexao_google_quebrada(prof.id, datetime.now())
+            raise GoogleCalendarError(f"Conexão Google da profissional '{prof.id}' falhou: {exc}") from None
+
+        self._cache_tokens[prof.id] = (access_token, agora_epoch + expires_in)
+        return prof.id, self._fabrica_cliente(access_token)
+
+    def _tratar_erro_chamada(self, prof_id: str, exc: GoogleCalendarError) -> None:
+        if exc.http_status in (401, 403):
+            self._cache_tokens.pop(prof_id, None)
+            self.repo.marcar_conexao_google_quebrada(prof_id, datetime.now())
+
+    def criar_evento(self, evento: EventoAgenda) -> str:
+        alvo = self._obter_cliente_para_profissional(evento.calendar_id, evento.profissional_id)
+        if alvo is None:
+            return ""
+        prof_id, cliente = alvo
+        try:
+            return cliente.inserir_evento(evento.calendar_id, montar_corpo_evento_google(evento))
+        except GoogleCalendarError as exc:
+            self._tratar_erro_chamada(prof_id, exc)
+            raise
+
+    def atualizar_evento(self, calendar_id: str, event_id: str, evento: EventoAgenda) -> str:
+        alvo = self._obter_cliente_para_profissional(calendar_id, evento.profissional_id)
+        if alvo is None:
+            return event_id
+        prof_id, cliente = alvo
+        try:
+            return cliente.atualizar_evento(calendar_id, event_id, montar_corpo_evento_google(evento))
+        except GoogleCalendarError as exc:
+            self._tratar_erro_chamada(prof_id, exc)
+            raise
+
+    def remover_evento(self, calendar_id: str, event_id: str) -> None:
+        alvo = self._obter_cliente_para_profissional(calendar_id)
+        if alvo is None:
+            return
+        prof_id, cliente = alvo
+        try:
+            cliente.deletar_evento(calendar_id, event_id)
+        except GoogleCalendarError as exc:
+            self._tratar_erro_chamada(prof_id, exc)
+            raise
+
+
 # --- Orquestrador com fila/outbox SQLite (nunca bloqueia o agendamento) ---
 
 
@@ -404,15 +587,25 @@ class SincronizadorCalendario:
         tz = ZoneInfo(self.config.salao.fuso_horario)
         return datetime.now(tz).replace(tzinfo=None)
 
+    def _obter_prof_dados(self, profissional_id: str) -> tuple[str, str | None, bool]:
+        """Retorna `(nome, google_calendar_id, conectada_por_oauth)` lendo do banco ou YAML."""
+        reg = self.repo.obter_profissional(profissional_id)
+        if reg is not None:
+            return reg.nome, reg.google_calendar_id, bool(reg.refresh_token_enc)
+        prof = self.config.obter_profissional(profissional_id)
+        return prof.nome, prof.google_calendar_id, False
+
     def _montar_evento(
         self,
         ag: AgendamentoRegistro,
         *,
         codigo_substituido: str | None = None,
     ) -> EventoAgenda | None:
-        prof = self.config.obter_profissional(ag.profissional_id)
-        calendar_id = (prof.google_calendar_id or "").strip()
+        prof_nome, cal_bruto, tem_oauth = self._obter_prof_dados(ag.profissional_id)
+        calendar_id = (cal_bruto or "").strip()
         if not calendar_id:
+            return None
+        if isinstance(self.espelho, EspelhoGoogleCalendarPorProfissional) and not tem_oauth:
             return None
         srv = self.config.obter_servico(ag.servico_id)
         fim = ag.inicio + timedelta(minutes=ag.duracao_minutos)
@@ -421,7 +614,7 @@ class SincronizadorCalendario:
             f"Espelho automático (somente leitura) — fonte da verdade: painel do salão.\n"
             f"Código: {ag.codigo}\n"
             f"Serviço: {srv.nome} ({ag.duracao_minutos} min)\n"
-            f"Profissional: {prof.nome}\n"
+            f"Profissional: {prof_nome}\n"
             f"Cliente: {ag.telefone}"
         )
         return EventoAgenda(
@@ -433,6 +626,7 @@ class SincronizadorCalendario:
             fim=fim,
             fuso_horario=self.config.salao.fuso_horario,
             codigo_substituido=codigo_substituido,
+            profissional_id=ag.profissional_id,
         )
 
     def ao_confirmar(
@@ -450,7 +644,6 @@ class SincronizadorCalendario:
 
         if codigo_substituido:
             if evento is None:
-                # Nova profissional não tem calendário configurado: se havia evento antigo, remove
                 if self.repo.obter_evento_calendario(codigo_substituido) is not None:
                     self.repo.enfileirar_outbox_calendario(
                         operacao="remover",
@@ -489,8 +682,8 @@ class SincronizadorCalendario:
         if not self.ativo:
             return
         ref_agora = agora or self._agora_salao()
-        prof = self.config.obter_profissional(agendamento.profissional_id)
-        tem_cal = bool((prof.google_calendar_id or "").strip())
+        _, cal_bruto, _ = self._obter_prof_dados(agendamento.profissional_id)
+        tem_cal = bool((cal_bruto or "").strip())
         tem_mapeado = self.repo.obter_evento_calendario(agendamento.codigo) is not None
         if not tem_cal and not tem_mapeado:
             return
@@ -510,20 +703,22 @@ class SincronizadorCalendario:
             if existente is not None:
                 cal_id, ev_id = existente
                 novo_id = self.espelho.atualizar_evento(cal_id, ev_id, evento)
-                self.repo.salvar_evento_calendario(
-                    agendamento_codigo=evento.agendamento_codigo,
-                    calendar_id=cal_id,
-                    google_event_id=novo_id,
-                    agora=ref_agora,
-                )
+                if novo_id:
+                    self.repo.salvar_evento_calendario(
+                        agendamento_codigo=evento.agendamento_codigo,
+                        calendar_id=cal_id,
+                        google_event_id=novo_id,
+                        agora=ref_agora,
+                    )
             else:
                 ev_id = self.espelho.criar_evento(evento)
-                self.repo.salvar_evento_calendario(
-                    agendamento_codigo=evento.agendamento_codigo,
-                    calendar_id=evento.calendar_id,
-                    google_event_id=ev_id,
-                    agora=ref_agora,
-                )
+                if ev_id:
+                    self.repo.salvar_evento_calendario(
+                        agendamento_codigo=evento.agendamento_codigo,
+                        calendar_id=evento.calendar_id,
+                        google_event_id=ev_id,
+                        agora=ref_agora,
+                    )
             return
 
         if item.operacao == "atualizar":
@@ -542,20 +737,22 @@ class SincronizadorCalendario:
                     ev_id = self.espelho.criar_evento(evento)
                 if chave_anterior != evento.agendamento_codigo:
                     self.repo.remover_evento_calendario(chave_anterior)
-                self.repo.salvar_evento_calendario(
-                    agendamento_codigo=evento.agendamento_codigo,
-                    calendar_id=evento.calendar_id,
-                    google_event_id=ev_id,
-                    agora=ref_agora,
-                )
+                if ev_id:
+                    self.repo.salvar_evento_calendario(
+                        agendamento_codigo=evento.agendamento_codigo,
+                        calendar_id=evento.calendar_id,
+                        google_event_id=ev_id,
+                        agora=ref_agora,
+                    )
             else:
                 ev_id = self.espelho.criar_evento(evento)
-                self.repo.salvar_evento_calendario(
-                    agendamento_codigo=evento.agendamento_codigo,
-                    calendar_id=evento.calendar_id,
-                    google_event_id=ev_id,
-                    agora=ref_agora,
-                )
+                if ev_id:
+                    self.repo.salvar_evento_calendario(
+                        agendamento_codigo=evento.agendamento_codigo,
+                        calendar_id=evento.calendar_id,
+                        google_event_id=ev_id,
+                        agora=ref_agora,
+                    )
             return
 
         if item.operacao == "remover":
@@ -604,9 +801,29 @@ def criar_sincronizador_calendario_env(
 ) -> SincronizadorCalendario:
     """Cria `SincronizadorCalendario` a partir do ambiente.
 
-    Se nenhuma credencial Google estiver configurada, retorna sincronizador com
-    espelho desligado (`espelho=None`), mantendo o bot funcionando normalmente.
+    Prioridade:
+    1. OAuth por funcionária (Etapa 11): quando `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`
+       e `TOKEN_ENCRYPTION_KEY` estão configurados.
+    2. Service Account (Etapa 7): quando `GOOGLE_SERVICE_ACCOUNT_JSON` ou
+       `GOOGLE_APPLICATION_CREDENTIALS` está configurado.
+    3. Espelho desligado (`espelho=None`), mantendo o bot funcionando normalmente.
     """
+    from salao_bot.google_oauth import (
+        ClienteGoogleOAuthHTTP,
+        obter_config_google_oauth_env,
+        obter_criptografia_tokens_env,
+    )
+
+    cfg_oauth = obter_config_google_oauth_env(env)
+    cripto = obter_criptografia_tokens_env(env)
+    if cfg_oauth is not None and cripto is not None:
+        espelho_oauth = EspelhoGoogleCalendarPorProfissional(
+            repositorio,
+            ClienteGoogleOAuthHTTP(cfg_oauth),
+            cripto,
+        )
+        return SincronizadorCalendario(config, repositorio, espelho=espelho_oauth)
+
     cred = carregar_credencial_google_env(env)
     if cred is None:
         return SincronizadorCalendario(config, repositorio, espelho=None)
