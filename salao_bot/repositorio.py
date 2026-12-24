@@ -704,6 +704,25 @@ class RepositorioSQLite:
             ).fetchall()
         return [self._row_para_agendamento(r) for r in rows]
 
+    def listar_proximos_agendamentos(
+        self,
+        a_partir_de: datetime,
+        limite: int = 20,
+    ) -> list[AgendamentoRegistro]:
+        """Lista agendamentos confirmados com `inicio >= a_partir_de`, ordenados por início."""
+        ref = _normalizar_naive(a_partir_de).isoformat()
+        with self._lock:
+            rows = self._exec(
+                """
+                SELECT * FROM agendamentos
+                WHERE status = 'confirmado' AND inicio >= ?
+                ORDER BY inicio ASC, id ASC
+                LIMIT ?
+                """,
+                (ref, limite),
+            ).fetchall()
+        return [self._row_para_agendamento(r) for r in rows]
+
     def listar_agendamentos_existentes(
         self,
         excluir_codigo: str | None = None,

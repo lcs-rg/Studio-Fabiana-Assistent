@@ -10,7 +10,7 @@ from __future__ import annotations
 import hmac
 import html
 import os
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -130,8 +130,17 @@ def _renderizar_html_painel(
     dia_sigla = dia_semana_de_data(data_alvo)
     expediente_dia = config_ativa.expediente[dia_sigla]
     agendamentos_dia = repo.listar_agendamentos_do_dia(data_alvo)
+    proximos_agendamentos = repo.listar_proximos_agendamentos(
+        datetime.combine(hoje, time.min),
+        limite=20,
+    )
     handoffs_pendentes = repo.listar_handoffs(apenas_pendentes=True)
     notificacoes_recentes = repo.listar_notificacoes(limite=8)
+    todas_profissionais = repo.listar_profissionais(apenas_ativas=False)
+    servicos_por_id = {s.id: s.nome for s in config_ativa.servicos}
+    profs_por_id = {p.id: p.nome for p in config_ativa.profissionais}
+    for p_reg in todas_profissionais:
+        profs_por_id.setdefault(p_reg.id, p_reg.nome)
 
     por_prof: dict[str, list[AgendamentoRegistro]] = {p.id: [] for p in config_ativa.profissionais}
     for ag in agendamentos_dia:
@@ -168,6 +177,55 @@ def _renderizar_html_painel(
             '<div class="alerta alerta-ok" role="status">'
             "Profissional reativada na agenda.</div>"
         )
+
+    # Card de próximos agendamentos confirmados (visível em qualquer data selecionada)
+    if proximos_agendamentos:
+        itens_proximos = []
+        for ag in proximos_agendamentos:
+            nome_srv = servicos_por_id.get(ag.servico_id, ag.servico_id)
+            nome_prof = profs_por_id.get(ag.profissional_id, ag.profissional_id)
+            tel_mascarado = mascarar_telefone(ag.telefone)
+            link_dia = _url_painel(token, ag.inicio.date())
+            itens_proximos.append(
+                f"""
+                <div class="agendamento" data-proximo-codigo="{html.escape(ag.codigo)}" data-proximo-data="{ag.inicio.date().isoformat()}">
+                  <div class="ag-principal">
+                    <div class="ag-hora-grande" style="min-width:68px">{ag.inicio.strftime('%d/%m')}<div class="meta">{ag.inicio.strftime('%H:%M')}</div></div>
+                    <div class="ag-detalhes">
+                      <div class="ag-servico">{html.escape(nome_srv)}</div>
+                      <div class="ag-meta">{html.escape(nome_prof)}</div>
+                      <div class="ag-meta" title="Cliente: {html.escape(ag.telefone)}">
+                        Cliente {html.escape(tel_mascarado)} · Código {html.escape(ag.codigo)}
+                      </div>
+                    </div>
+                  </div>
+                  <a class="btn btn-secundario" href="{html.escape(link_dia)}">Abrir dia</a>
+                </div>
+                """
+            )
+        secao_proximos = f"""
+        <section class="card" data-card-proximos="true" aria-label="Próximos agendamentos">
+          <div class="eyebrow">PRÓXIMOS</div>
+          <div class="card-header">
+            <h2 class="card-titulo">Próximos agendamentos</h2>
+            <span class="pill pill-accent" data-proximos-count="true">{len(proximos_agendamentos)}</span>
+          </div>
+          <div class="timeline">
+            {''.join(itens_proximos)}
+          </div>
+        </section>
+        """
+    else:
+        secao_proximos = """
+        <section class="card" data-card-proximos="true" aria-label="Próximos agendamentos">
+          <div class="eyebrow">PRÓXIMOS</div>
+          <div class="card-header">
+            <h2 class="card-titulo">Próximos agendamentos</h2>
+            <span class="pill" data-proximos-count="true">0</span>
+          </div>
+          <p class="vazio">Nenhum agendamento futuro confirmado no momento.</p>
+        </section>
+        """
 
     # Bloco de handoffs pendentes como card de notificações com badge numérico e ponto de não resolvido
     if handoffs_pendentes:
@@ -247,7 +305,7 @@ def _renderizar_html_painel(
                 prof.almoco.fim,
             )
 
-        nomes_servicos = [config_ativa.obter_servico(sid).nome for sid in prof.servicos[:3]]
+        nomes_servicos = [servicos_por_id.get(sid, sid) for sid in prof.servicos[:3]]
         meta_servicos = " · ".join(nomes_servicos)
 
         itens_html = []
@@ -255,7 +313,7 @@ def _renderizar_html_painel(
             itens_html.append('<p class="vazio">Nenhum horário marcado para este dia.</p>')
         else:
             for ag in confirmados:
-                srv = config_ativa.obter_servico(ag.servico_id)
+                nome_srv = servicos_por_id.get(ag.servico_id, ag.servico_id)
                 fim_ag = ag.inicio + timedelta(minutes=ag.duracao_minutos)
                 cancel_url = f"/painel/cancelar/{ag.codigo}?{_qs_acao(token, data_alvo)}"
                 tel_mascarado = mascarar_telefone(ag.telefone)
@@ -266,7 +324,7 @@ def _renderizar_html_painel(
                         <div class="ag-hora-grande">{ag.inicio.strftime('%H:%M')}</div>
                         <div class="ag-detalhes">
                           <div class="ag-servico">
-                            {html.escape(srv.nome)}
+                            {html.escape(nome_srv)}
                             <span class="pill pill-accent" style="margin-left:6px">{ag.duracao_minutos} min</span>
                           </div>
                           <div class="ag-meta" title="Cliente: {html.escape(ag.telefone)}">
@@ -284,7 +342,7 @@ def _renderizar_html_painel(
         if cancelados:
             itens_cancelados = []
             for ag in cancelados:
-                srv = config_ativa.obter_servico(ag.servico_id)
+                nome_srv = servicos_por_id.get(ag.servico_id, ag.servico_id)
                 origem_txt = (
                     "cancelado pelo salão"
                     if ag.cancelado_por == "salao"
@@ -295,7 +353,7 @@ def _renderizar_html_painel(
                 itens_cancelados.append(
                     f"""
                     <div class="agendamento ag-cancelado" data-cliente="{html.escape(ag.telefone)}">
-                      <span>{ag.inicio.strftime('%H:%M')} · {html.escape(srv.nome)} · {html.escape(mascarar_telefone(ag.telefone))} · Código {html.escape(ag.codigo)} ({origem_txt})</span>
+                      <span>{ag.inicio.strftime('%H:%M')} · {html.escape(nome_srv)} · {html.escape(mascarar_telefone(ag.telefone))} · Código {html.escape(ag.codigo)} ({origem_txt})</span>
                     </div>
                     """
                 )
@@ -417,6 +475,7 @@ def _renderizar_html_painel(
         </section>
 
         <div class="coluna-stack">
+          {secao_proximos}
           {secao_handoff}
           {secao_notif}
         </div>
@@ -424,7 +483,7 @@ def _renderizar_html_painel(
 
       {renderizar_secao_equipe_html(
           config=config_ativa,
-          profissionais=repo.listar_profissionais(apenas_ativas=False),
+          profissionais=todas_profissionais,
           data_alvo=data_alvo,
           token_query=token,
           link_convite_gerado=convite_link,

@@ -293,7 +293,7 @@ class Etapa4WhatsAppAdapterTests(unittest.TestCase):
         self.assertEqual(msg_servicos["type"], "interactive")
         self.assertEqual(msg_servicos["interactive"]["type"], "list")
         rows_servicos = msg_servicos["interactive"]["action"]["sections"][0]["rows"]
-        self.assertEqual(len(rows_servicos), 7)
+        self.assertEqual(len(rows_servicos), 10)
         self.assertTrue(all(len(row["title"]) <= 24 for row in rows_servicos))
 
         # 2. Cliente escolhe serviço via list_reply -> recebe botões de profissionais (2 opções)

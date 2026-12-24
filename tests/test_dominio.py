@@ -37,7 +37,7 @@ QUARTA = date(2026, 12, 23)
 class ConfigSalaoTests(unittest.TestCase):
     def test_carrega_salao_yaml_mvp_valido(self) -> None:
         config = carregar_config_salao(SALAO_YAML)
-        self.assertEqual(len(config.servicos), 6)
+        self.assertEqual(len(config.servicos), 9)
         self.assertEqual(len(config.profissionais), 3)
         self.assertTrue(all(s.preco is None for s in config.servicos))
         self.assertIsNone(config.expediente["dom"])

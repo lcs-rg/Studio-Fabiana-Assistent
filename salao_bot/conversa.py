@@ -783,8 +783,8 @@ class MotorConversa:
         sessao.dados = {"erros_consecutivos": 0, "fora_do_fluxo_count": 0}
         prompt, opcoes = self._prompt_servicos()
         saudacao = (
-            f"Olá! Você está falando com o {self.config.salao.nome} 💇‍♀️\n"
-            "Sou a assistente virtual do studio e posso te ajudar a agendar seu horário."
+            f"Olá! Seja muito bem-vinda ao {self.config.salao.nome} 💇‍♀️\n"
+            "Permita-se viver esse momento com a gente! Sou a assistente virtual do studio e posso te ajudar a agendar seu horário."
         )
         partes = [p for p in (prefixo, saudacao, prompt) if p]
         return self._salvar_e_responder(

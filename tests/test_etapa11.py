@@ -203,9 +203,9 @@ class Etapa11GoogleLoginEquipeTests(unittest.TestCase):
             agora=AGORA_REF,
         )
 
-        # Cliente escolhe Manicure (opção 4) -> Camila aparece junto com Profissional B
+        # Cliente escolhe Manicure (opção 7) -> Camila aparece junto com Profissional B
         motor.processar_mensagem("5585900000601", "oi", agora=AGORA_REF)
-        r_profs = motor.processar_mensagem("5585900000601", "4", agora=AGORA_REF)
+        r_profs = motor.processar_mensagem("5585900000601", "7", agora=AGORA_REF)
         nomes = [op.label for op in r_profs.opcoes]
         self.assertIn("Camila (cadastrada no banco)", nomes)
 
@@ -405,7 +405,7 @@ class Etapa11GoogleLoginEquipeTests(unittest.TestCase):
 
         # Agendamento para prof_b (sem conexão Google) confirma normalmente sem erro nem evento
         motor.processar_mensagem("5585900000604", "oi", agora=AGORA_REF)
-        motor.processar_mensagem("5585900000604", "4", agora=AGORA_REF)  # Manicure
+        motor.processar_mensagem("5585900000604", "7", agora=AGORA_REF)  # Manicure
         motor.processar_mensagem("5585900000604", "1", agora=AGORA_REF)  # prof_b
         motor.processar_mensagem("5585900000604", "26/12 14:00", agora=AGORA_REF)
         r_b = motor.processar_mensagem("5585900000604", "1", agora=AGORA_REF)

@@ -49,7 +49,7 @@ class FluxoConversaTests(unittest.TestCase):
     def test_caminho_feliz_confirma_e_notifica_recepcao_exatamente_uma_vez(self) -> None:
         r1 = self.motor.processar_mensagem("5511900000001", "oi", agora=AGORA_REF)
         self.assertEqual(r1.estado, "escolhendo_servico")
-        self.assertEqual(len(r1.opcoes), 7)
+        self.assertEqual(len(r1.opcoes), 10)
         self.assertNotIn("R$", r1.texto)  # preco: null -> bot não fala de preço
 
         r2 = self.motor.processar_mensagem("5511900000001", "1", agora=AGORA_REF)
@@ -258,7 +258,7 @@ class FluxoConversaTests(unittest.TestCase):
             agora=AGORA_REF,
         )
         self.assertEqual(r1.estado, "escolhendo_servico")
-        self.assertIn("09:00 às 19:00", r1.texto)
+        self.assertIn("09:00 às 18:00", r1.texto)
         self.assertIn("fechado", r1.texto)
         self.assertIsNone(r1.handoff)
 
