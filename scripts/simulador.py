@@ -87,6 +87,7 @@ def executar_demo_simulada(
     print(f"--- CENA 1: Cliente 1 faz agendamento direto ({data_br} às 10:00) ---")
     cena_1 = [
         ("5585900000001", "oi"),
+        ("5585900000001", "menu"),
         ("5585900000001", "1"),                  # Corte feminino (60 min)
         ("5585900000001", "1"),                  # Profissional A — cabelo (exemplo)
         ("5585900000001", f"{data_br} 10:00"),   # Data da demo às 10:00
@@ -102,6 +103,7 @@ def executar_demo_simulada(
     print(f"\n--- CENA 2: Cliente 2 pede horário ocupado ({data_br} às 10:00) e prioriza HORÁRIO ---")
     cena_2 = [
         ("5585900000002", "oi"),
+        ("5585900000002", "menu"),
         ("5585900000002", "1"),                  # Corte feminino
         ("5585900000002", "1"),                  # Profissional A (ocupada às 10:00)
         ("5585900000002", f"{data_br} 10:00"),   # Dispara conflito horário-ou-profissional

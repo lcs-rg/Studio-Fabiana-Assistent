@@ -62,7 +62,7 @@ class Etapa16EspelhoImediatoDonoTests(unittest.TestCase):
         motor = MotorConversa(self.config, self.repo, sincronizador_calendario=sinc)
 
         telefone = "5585988887766"
-        motor.processar_mensagem(telefone, "oi", agora=AGORA_REF)
+        motor.processar_mensagem(telefone, "menu", agora=AGORA_REF)
         motor.processar_mensagem(telefone, "1", agora=AGORA_REF)  # Corte feminino
         motor.processar_mensagem(telefone, "1", agora=AGORA_REF)  # prof_a
         motor.processar_mensagem(telefone, "26/12 10:00", agora=AGORA_REF)
@@ -121,7 +121,7 @@ class Etapa16EspelhoImediatoDonoTests(unittest.TestCase):
 
         motor = MotorConversa(self.config, self.repo, sincronizador_calendario=sinc)
         telefone = "5585977771234"
-        motor.processar_mensagem(telefone, "oi", agora=AGORA_REF)
+        motor.processar_mensagem(telefone, "menu", agora=AGORA_REF)
         motor.processar_mensagem(telefone, "1", agora=AGORA_REF)
         motor.processar_mensagem(telefone, "1", agora=AGORA_REF)
         motor.processar_mensagem(telefone, "26/12 14:00", agora=AGORA_REF)

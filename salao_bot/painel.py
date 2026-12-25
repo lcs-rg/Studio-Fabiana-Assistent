@@ -454,6 +454,45 @@ def _renderizar_html_painel(
         </section>
         """
 
+    # Dúvidas recebidas em texto livre (RAG — Etapa 18, sem telefone completo)
+    duvidas_rag = repo.listar_duvidas_rag(limite=10)
+    if duvidas_rag:
+        itens_rag = []
+        for d in duvidas_rag:
+            badge_status = (
+                '<span class="pill pill-ok">Respondida</span>'
+                if d.respondida
+                else '<span class="pill pill-aviso">Não soube</span>'
+            )
+            fontes_txt = ", ".join(d.fontes) if d.fontes else "sem documento"
+            itens_rag.append(
+                f"<li><strong>{d.criado_em.strftime('%d/%m %H:%M')}</strong> · "
+                f"{html.escape(d.telefone_mascarado)} {badge_status}<br>"
+                f"<span>{html.escape(d.pergunta)}</span> "
+                f"<span class=\"meta\">({html.escape(fontes_txt)})</span></li>"
+            )
+        secao_duvidas_rag = f"""
+        <section class="card" data-card-duvidas-rag="true" aria-label="Dúvidas recebidas pelo assistente">
+          <div class="eyebrow">CURADORIA RAG</div>
+          <div class="card-header">
+            <h2 class="card-titulo">Dúvidas recebidas</h2>
+            <span class="pill">{len(duvidas_rag)}</span>
+          </div>
+          <ul class="lista-notifs">{''.join(itens_rag)}</ul>
+        </section>
+        """
+    else:
+        secao_duvidas_rag = """
+        <section class="card" data-card-duvidas-rag="true" aria-label="Dúvidas recebidas pelo assistente">
+          <div class="eyebrow">CURADORIA RAG</div>
+          <div class="card-header">
+            <h2 class="card-titulo">Dúvidas recebidas</h2>
+            <span class="pill">0</span>
+          </div>
+          <p class="vazio">Nenhuma dúvida registrada ainda.</p>
+        </section>
+        """
+
     ontem = hoje - timedelta(days=1)
     amanha = hoje + timedelta(days=1)
     cls_ontem = "seg-btn ativo" if data_alvo == ontem else "seg-btn"
@@ -522,6 +561,7 @@ def _renderizar_html_painel(
         <div class="coluna-stack">
           {secao_proximos}
           {secao_handoff}
+          {secao_duvidas_rag}
           {secao_notif}
         </div>
       </div>

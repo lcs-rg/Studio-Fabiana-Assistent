@@ -7,6 +7,7 @@ conflitos, alternativas, cancelamento e remarcação vêm do motor determinísti
 
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 from datetime import date, datetime, time, timedelta
@@ -32,6 +33,7 @@ from salao_bot.disponibilidade import (
     listar_horarios_livres,
 )
 from salao_bot.notificacao import NotificadorLogPainel, NotificadorRecepcao
+from salao_bot.rag import IndiceRAGLocal
 from salao_bot.repositorio import (
     AgendamentoRegistro,
     ConflitoReservaError,
@@ -40,6 +42,55 @@ from salao_bot.repositorio import (
     RepositorioSQLite,
     SessaoConversa,
 )
+from salao_bot.ui_tema import mascarar_telefone
+
+logger = logging.getLogger(__name__)
+
+_COMANDOS_ABRIR_MENU = {
+    "menu",
+    "/menu",
+    "agendar",
+    "marcar",
+    "marcar horario",
+    "quero agendar",
+    "quero marcar",
+    "agendamento",
+    "fazer agendamento",
+    "ver menu",
+    "ver servicos",
+    "servicos",
+    "opcoes",
+}
+
+
+def _extrair_primeiro_nome(nome_bruto: str | None) -> str | None:
+    """Extrai o primeiro nome legível do perfil WhatsApp (ignora números/símbolos)."""
+    if not nome_bruto:
+        return None
+    for parte in nome_bruto.strip().split():
+        limpa = re.sub(r"[^A-Za-zÀ-ÖØ-öø-ÿ'-]", "", parte)
+        if len(limpa) >= 2:
+            return limpa[0].upper() + limpa[1:]
+    return None
+
+
+def _texto_incompreensivel(texto_limpo: str, texto_norm: str) -> bool:
+    """Identifica entradas curtas ou sem palavras legíveis (ex.: '???', '123', 'xkcd')."""
+    if not texto_norm:
+        return True
+    palavras_letras = re.findall(r"[a-z]{2,}", texto_norm)
+    if not palavras_letras:
+        return True
+    # Uma única palavra curta sem vogal (ex.: 'kkkk', 'asdf', 'xyz')
+    if len(palavras_letras) == 1:
+        p = palavras_letras[0]
+        if len(p) <= 2:
+            return True
+        if not any(v in p for v in "aeiou"):
+            return True
+        if len(set(p)) <= 2 and len(p) >= 3:
+            return True
+    return False
 
 _NOMES_DIAS: dict[DiaSemana, str] = {
     "seg": "seg",
@@ -235,6 +286,7 @@ class MotorConversa:
         expiracao_sessao_minutos: int = 30,
         notificador: NotificadorRecepcao | None = None,
         sincronizador_calendario: Any | None = None,
+        indice_rag: IndiceRAGLocal | None = None,
     ) -> None:
         self._config_base = config
         self.repo = repositorio
@@ -242,6 +294,11 @@ class MotorConversa:
         self.expiracao_sessao_minutos = expiracao_sessao_minutos
         self.notificador: NotificadorRecepcao = notificador or NotificadorLogPainel()
         self.sincronizador_calendario = sincronizador_calendario
+        self.rag: IndiceRAGLocal = (
+            indice_rag
+            if indice_rag is not None
+            else IndiceRAGLocal(nome_salao=config.salao.nome)
+        )
 
     @property
     def config(self) -> ConfigSalao:
@@ -260,6 +317,7 @@ class MotorConversa:
         *,
         agora: datetime | None = None,
         message_id: str | None = None,
+        nome_cliente: str | None = None,
     ) -> RespostaBot:
         ref_agora = _normalizar_naive(agora or agora_no_fuso_salao(self.config))
 
@@ -276,7 +334,12 @@ class MotorConversa:
                     duplicada=True,
                 )
 
-        resposta = self._processar_turno(telefone=telefone, texto=texto, ref_agora=ref_agora)
+        resposta = self._processar_turno(
+            telefone=telefone,
+            texto=texto,
+            ref_agora=ref_agora,
+            nome_cliente=nome_cliente,
+        )
 
         if message_id is not None:
             self.repo.registrar_mensagem_processada(
@@ -301,12 +364,19 @@ class MotorConversa:
         telefone: str,
         texto: str,
         ref_agora: datetime,
+        nome_cliente: str | None = None,
     ) -> RespostaBot:
         sessao, expirou = self.repo.carregar_sessao(
             telefone=telefone,
             agora=ref_agora,
             expiracao_minutos=self.expiracao_sessao_minutos,
         )
+
+        primeiro_nome = _extrair_primeiro_nome(nome_cliente)
+        if primeiro_nome:
+            sessao.dados["nome_cliente"] = primeiro_nome
+        elif "nome_cliente" in sessao.dados:
+            primeiro_nome = _extrair_primeiro_nome(str(sessao.dados.get("nome_cliente") or ""))
 
         texto_limpo = texto.strip()
         texto_norm = _normalizar_texto(texto_limpo)
@@ -372,21 +442,23 @@ class MotorConversa:
             return self._iniciar_agendamento(
                 sessao=sessao,
                 agora=ref_agora,
-                prefixo="Tudo bem, vamos voltar ao início.",
+                prefixo=None if texto_norm in {"menu", "/menu"} else "Tudo bem, vamos voltar ao início.",
                 sessao_expirada=expirou,
             )
 
-        # Se ficou inativa por tempo demais, recomeça limpa sem jargão técnico
+        # Se ficou inativa por tempo demais, envia saudação curta e volta para aguardando_intencao
         if expirou:
-            return self._iniciar_agendamento(
+            return self._saudacao_curta(
                 sessao=sessao,
                 agora=ref_agora,
-                prefixo="Faz um tempinho que paramos por aqui. Vamos recomeçar?",
+                nome_cliente=primeiro_nome,
+                prefixo="Faz um tempinho que paramos por aqui.",
                 sessao_expirada=True,
             )
 
         handlers = {
             "inicio": self._estado_inicio,
+            "aguardando_intencao": self._estado_aguardando_intencao,
             "escolhendo_servico": self._estado_escolhendo_servico,
             "escolhendo_profissional": self._estado_escolhendo_profissional,
             "escolhendo_dia": self._estado_escolhendo_dia,
@@ -771,6 +843,38 @@ class MotorConversa:
 
     # --- Handlers dos estados ---
 
+    def _saudacao_curta(
+        self,
+        *,
+        sessao: SessaoConversa,
+        agora: datetime,
+        nome_cliente: str | None = None,
+        prefixo: str | None = None,
+        sessao_expirada: bool = False,
+    ) -> RespostaBot:
+        primeiro_nome = _extrair_primeiro_nome(nome_cliente or sessao.dados.get("nome_cliente"))
+        sessao.estado = "aguardando_intencao"
+        sessao.dados = {"erros_intencao": 0}
+        if primeiro_nome:
+            sessao.dados["nome_cliente"] = primeiro_nome
+            abertura = f"Olá, {primeiro_nome}!"
+        else:
+            abertura = "Olá!"
+
+        saudacao = (
+            f"{abertura} Seja bem-vindo(a) ao {self.config.salao.nome}. "
+            "Sou a assistente virtual do studio. Como posso te ajudar hoje? "
+            "Pode me fazer uma pergunta ou digitar 'menu' para agendar."
+        )
+        texto = f"{prefixo} {saudacao}" if prefixo else saudacao
+        return self._salvar_e_responder(
+            sessao,
+            agora,
+            texto=texto,
+            opcoes=[],
+            sessao_expirada=sessao_expirada,
+        )
+
     def _iniciar_agendamento(
         self,
         *,
@@ -779,14 +883,13 @@ class MotorConversa:
         prefixo: str | None = None,
         sessao_expirada: bool = False,
     ) -> RespostaBot:
+        nome_guardado = sessao.dados.get("nome_cliente")
         sessao.estado = "escolhendo_servico"
         sessao.dados = {"erros_consecutivos": 0, "fora_do_fluxo_count": 0}
+        if nome_guardado:
+            sessao.dados["nome_cliente"] = nome_guardado
         prompt, opcoes = self._prompt_servicos()
-        saudacao = (
-            f"Olá! Seja muito bem-vinda ao {self.config.salao.nome} 💇‍♀️\n"
-            "Permita-se viver esse momento com a gente! Sou a assistente virtual do studio e posso te ajudar a agendar seu horário."
-        )
-        partes = [p for p in (prefixo, saudacao, prompt) if p]
+        partes = [p for p in (prefixo, prompt) if p]
         return self._salvar_e_responder(
             sessao,
             agora,
@@ -802,20 +905,65 @@ class MotorConversa:
         texto_norm: str,
         agora: datetime,
     ) -> RespostaBot:
-        tipo_fora = _detectar_fora_do_fluxo(texto_norm)
-        if tipo_fora is not None:
-            info = self._montar_resposta_basica(tipo_fora)
-            sessao.estado = "escolhendo_servico"
-            sessao.dados = {"erros_consecutivos": 0, "fora_do_fluxo_count": 1}
-            prompt, opcoes = self._prompt_servicos()
+        # Primeira mensagem de conversa nova: apenas saudação curta com primeiro nome (sem opções).
+        return self._saudacao_curta(
+            sessao=sessao,
+            agora=agora,
+            nome_cliente=sessao.dados.get("nome_cliente"),
+        )
+
+    def _estado_aguardando_intencao(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+    ) -> RespostaBot:
+        if texto_norm in _COMANDOS_ABRIR_MENU:
+            return self._iniciar_agendamento(sessao=sessao, agora=agora)
+
+        if _texto_incompreensivel(texto_limpo, texto_norm):
+            erros = int(sessao.dados.get("erros_intencao", 0)) + 1
+            if erros >= 2:
+                return self._iniciar_agendamento(
+                    sessao=sessao,
+                    agora=agora,
+                    prefixo="Vou te mostrar o menu para facilitar:",
+                )
+            sessao.dados["erros_intencao"] = erros
             return self._salvar_e_responder(
                 sessao,
                 agora,
-                texto=f"{info}\n\nSe quiser agendar agora:\n{prompt}",
-                opcoes=opcoes,
+                texto=(
+                    "Não entendi bem o que você precisa. "
+                    "Pode me fazer uma pergunta sobre o studio, digitar 'menu' para agendar "
+                    "ou 'atendente' para falar com a equipe."
+                ),
+                opcoes=[],
             )
 
-        return self._iniciar_agendamento(sessao=sessao, agora=agora)
+        sessao.dados["erros_intencao"] = 0
+        resp_rag = self.rag.responder(texto_limpo)
+        tel_mascarado = mascarar_telefone(sessao.telefone)
+        self.repo.registrar_duvida_rag(
+            telefone_mascarado=tel_mascarado,
+            pergunta=texto_limpo,
+            respondida=resp_rag.respondida,
+            fontes=list(resp_rag.fontes),
+            agora=agora,
+        )
+        logger.info(
+            "Dúvida RAG [%s] respondida=%s fontes=%s",
+            tel_mascarado,
+            resp_rag.respondida,
+            ",".join(resp_rag.fontes) or "nenhuma",
+        )
+        return self._salvar_e_responder(
+            sessao,
+            agora,
+            texto=resp_rag.texto,
+            opcoes=[],
+        )
 
     def _estado_escolhendo_servico(
         self,

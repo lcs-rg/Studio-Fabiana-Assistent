@@ -145,7 +145,7 @@ class Etapa6ServidorUnicoTests(unittest.TestCase):
                 http = TestClient(app)
                 telefone = "5585900000301"
                 turnos = [
-                    ("wamid.S1", "oi"),
+                    ("wamid.S1", "menu"),
                     ("wamid.S2", "1"),            # Corte feminino
                     ("wamid.S3", "1"),            # Profissional A
                     ("wamid.S4", "26/12 10:00"),  # Sábado 26/12 às 10:00

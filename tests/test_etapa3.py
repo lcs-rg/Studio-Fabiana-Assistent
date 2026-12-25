@@ -57,7 +57,7 @@ class Etapa3TravaIdempotenciaPainelTests(unittest.TestCase):
             try:
                 # Ambas as clientes chegam ao estado `confirmando` no mesmo slot (19/12 10:00, prof_a)
                 for motor, tel in ((motor_a, "5585900000001"), (motor_b, "5585900000002")):
-                    motor.processar_mensagem(tel, "oi", agora=AGORA_REF)
+                    motor.processar_mensagem(tel, "menu", agora=AGORA_REF)
                     motor.processar_mensagem(tel, "1", agora=AGORA_REF)  # Corte feminino
                     motor.processar_mensagem(tel, "1", agora=AGORA_REF)  # Profissional A
                     r_conf = motor.processar_mensagem(tel, "19/12 10:00", agora=AGORA_REF)
@@ -111,7 +111,7 @@ class Etapa3TravaIdempotenciaPainelTests(unittest.TestCase):
         espiao = _NotificadorEspiao()
         motor = MotorConversa(self.config, repo, notificador=espiao)
         try:
-            motor.processar_mensagem("5585900000010", "oi", agora=AGORA_REF, message_id="msg-1")
+            motor.processar_mensagem("5585900000010", "menu", agora=AGORA_REF, message_id="msg-1")
             motor.processar_mensagem("5585900000010", "1", agora=AGORA_REF, message_id="msg-2")
             motor.processar_mensagem("5585900000010", "1", agora=AGORA_REF, message_id="msg-3")
             motor.processar_mensagem("5585900000010", "19/12 10:00", agora=AGORA_REF, message_id="msg-4")
@@ -151,7 +151,7 @@ class Etapa3TravaIdempotenciaPainelTests(unittest.TestCase):
         motor = MotorConversa(self.config, repo)
         try:
             # Popula 1 agendamento confirmado e 1 handoff pendente
-            motor.processar_mensagem("5585900000021", "oi", agora=AGORA_REF)
+            motor.processar_mensagem("5585900000021", "menu", agora=AGORA_REF)
             motor.processar_mensagem("5585900000021", "1", agora=AGORA_REF)
             motor.processar_mensagem("5585900000021", "1", agora=AGORA_REF)
             motor.processar_mensagem("5585900000021", "19/12 10:00", agora=AGORA_REF)

@@ -180,6 +180,19 @@ class HandoffRegistro(BaseModel):
     criado_em: datetime
 
 
+class DuvidaRAGRegistro(BaseModel):
+    """Dúvida recebida em texto livre e atendida (ou não) pelo RAG local (Etapa 18)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: int
+    telefone_mascarado: str
+    pergunta: str
+    respondida: bool
+    fontes: list[str]
+    criado_em: datetime
+
+
 class OutboxCalendarioItem(BaseModel):
     """Item da fila/outbox de sincronização com espelho de agenda (Etapa 7)."""
 
@@ -509,6 +522,18 @@ class RepositorioSQLite:
                 """
                 CREATE INDEX IF NOT EXISTS idx_profissionais_convite_hash
                     ON profissionais (convite_token_hash)
+                """
+            )
+            self._exec(
+                f"""
+                CREATE TABLE IF NOT EXISTS duvidas_rag (
+                    id {pk_auto},
+                    telefone_mascarado TEXT NOT NULL,
+                    pergunta TEXT NOT NULL,
+                    respondida INTEGER NOT NULL,
+                    fontes_json TEXT NOT NULL,
+                    criado_em TEXT NOT NULL
+                )
                 """
             )
 
@@ -1185,6 +1210,62 @@ class RepositorioSQLite:
                 (handoff_id,),
             )
             return cur.rowcount == 1
+
+    # --- Dúvidas RAG (Etapa 18 — curadoria de documentos) ---
+
+    def registrar_duvida_rag(
+        self,
+        *,
+        telefone_mascarado: str,
+        pergunta: str,
+        respondida: bool,
+        fontes: list[str],
+        agora: datetime,
+    ) -> DuvidaRAGRegistro:
+        """Registra pergunta livre e se o RAG respondeu ou caiu em não-sei (sem telefone completo)."""
+        ref_agora = _normalizar_naive(agora)
+        pergunta_limpa = pergunta.strip()[:500]
+        with self._transacao_imediata():
+            duvida_id = self._insert_returning_id(
+                """
+                INSERT INTO duvidas_rag (
+                    telefone_mascarado, pergunta, respondida, fontes_json, criado_em
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    telefone_mascarado,
+                    pergunta_limpa,
+                    1 if respondida else 0,
+                    json.dumps(list(fontes), ensure_ascii=False),
+                    ref_agora.isoformat(),
+                ),
+            )
+        return DuvidaRAGRegistro(
+            id=duvida_id,
+            telefone_mascarado=telefone_mascarado,
+            pergunta=pergunta_limpa,
+            respondida=respondida,
+            fontes=list(fontes),
+            criado_em=ref_agora,
+        )
+
+    def listar_duvidas_rag(self, *, limite: int = 15) -> list[DuvidaRAGRegistro]:
+        with self._lock:
+            rows = self._exec(
+                "SELECT * FROM duvidas_rag ORDER BY id DESC LIMIT ?",
+                (limite,),
+            ).fetchall()
+        return [
+            DuvidaRAGRegistro(
+                id=r["id"],
+                telefone_mascarado=str(r["telefone_mascarado"]),
+                pergunta=str(r["pergunta"]),
+                respondida=bool(r["respondida"]),
+                fontes=json.loads(r["fontes_json"]),
+                criado_em=datetime.fromisoformat(r["criado_em"]),
+            )
+            for r in rows
+        ]
 
     # --- Espelho de agenda (mapeamento + outbox da Etapa 7) ---
 

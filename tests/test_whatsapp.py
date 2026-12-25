@@ -285,7 +285,7 @@ class Etapa4WhatsAppAdapterTests(unittest.TestCase):
             _payload_meta_texto(
                 telefone=TELEFONE_CLIENTE,
                 message_id="wamid.F1",
-                texto="oi",
+                texto="menu",
             )
         )
         self.assertEqual(r1.status_code, 200)
@@ -413,7 +413,7 @@ class Etapa4WhatsAppAdapterTests(unittest.TestCase):
     def test_mensagem_duplicada_nao_duplica_reserva_nem_notificacao(self) -> None:
         # Avança até o estado confirmando
         self._post_assinado(
-            _payload_meta_texto(telefone=TELEFONE_CLIENTE, message_id="wamid.D1", texto="oi")
+            _payload_meta_texto(telefone=TELEFONE_CLIENTE, message_id="wamid.D1", texto="menu")
         )
         self._post_assinado(
             _payload_meta_texto(telefone=TELEFONE_CLIENTE, message_id="wamid.D2", texto="1")
@@ -457,7 +457,7 @@ class Etapa4WhatsAppAdapterTests(unittest.TestCase):
 
     def test_botao_com_id_direto_sem_prefixo_vira_escolha_no_motor(self) -> None:
         self._post_assinado(
-            _payload_meta_texto(telefone=TELEFONE_CLIENTE, message_id="wamid.B1", texto="oi")
+            _payload_meta_texto(telefone=TELEFONE_CLIENTE, message_id="wamid.B1", texto="menu")
         )
         # Envia button_reply com id direto ("corte_feminino") sem prefixo "op:<n>:"
         resp = self._post_assinado(

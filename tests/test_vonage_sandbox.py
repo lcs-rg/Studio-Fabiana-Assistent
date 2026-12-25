@@ -154,7 +154,7 @@ class Etapa8VonageSandboxTests(unittest.TestCase):
             http_rec = TestClient(app_rec)
             try:
                 turnos = [
-                    ("v-msg-1", "oi"),
+                    ("v-msg-1", "menu"),
                     ("v-msg-2", "1"),            # Corte feminino
                     ("v-msg-3", "1"),            # Profissional A
                     ("v-msg-4", "26/12 10:00"),  # Sábado 26/12 às 10:00

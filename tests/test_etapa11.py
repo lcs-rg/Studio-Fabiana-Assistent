@@ -204,7 +204,7 @@ class Etapa11GoogleLoginEquipeTests(unittest.TestCase):
         )
 
         # Cliente escolhe Manicure (opção 7) -> Camila aparece junto com Profissional B
-        motor.processar_mensagem("5585900000601", "oi", agora=AGORA_REF)
+        motor.processar_mensagem("5585900000601", "menu", agora=AGORA_REF)
         r_profs = motor.processar_mensagem("5585900000601", "7", agora=AGORA_REF)
         nomes = [op.label for op in r_profs.opcoes]
         self.assertIn("Camila (cadastrada no banco)", nomes)
@@ -359,7 +359,7 @@ class Etapa11GoogleLoginEquipeTests(unittest.TestCase):
         self.assertIsNone(prof_a.google_email)
 
         # No fluxo de agendamento de Corte feminino (1), prof_a não aparece mais (só prof_c)
-        motor.processar_mensagem("5585900000602", "oi", agora=AGORA_REF)
+        motor.processar_mensagem("5585900000602", "menu", agora=AGORA_REF)
         r_profs = motor.processar_mensagem("5585900000602", "1", agora=AGORA_REF)
         ids_profs = [op.id for op in r_profs.opcoes]
         self.assertNotIn("prof_a", ids_profs)
@@ -393,7 +393,7 @@ class Etapa11GoogleLoginEquipeTests(unittest.TestCase):
         motor = MotorConversa(self.config, self.repo, sincronizador_calendario=sinc)
 
         # Agendamento para prof_a usa access_token renovado do rt-ana e cal_ana
-        motor.processar_mensagem("5585900000603", "oi", agora=AGORA_REF)
+        motor.processar_mensagem("5585900000603", "menu", agora=AGORA_REF)
         motor.processar_mensagem("5585900000603", "1", agora=AGORA_REF)  # Corte feminino
         motor.processar_mensagem("5585900000603", "1", agora=AGORA_REF)  # prof_a
         motor.processar_mensagem("5585900000603", "26/12 10:00", agora=AGORA_REF)
@@ -404,7 +404,7 @@ class Etapa11GoogleLoginEquipeTests(unittest.TestCase):
         self.assertEqual(eventos_enviados[0]["calendar_id"], "cal_ana@group.calendar.google.com")
 
         # Agendamento para prof_b (sem conexão Google) confirma normalmente sem erro nem evento
-        motor.processar_mensagem("5585900000604", "oi", agora=AGORA_REF)
+        motor.processar_mensagem("5585900000604", "menu", agora=AGORA_REF)
         motor.processar_mensagem("5585900000604", "7", agora=AGORA_REF)  # Manicure
         motor.processar_mensagem("5585900000604", "1", agora=AGORA_REF)  # prof_b
         motor.processar_mensagem("5585900000604", "26/12 14:00", agora=AGORA_REF)
@@ -414,7 +414,7 @@ class Etapa11GoogleLoginEquipeTests(unittest.TestCase):
 
         # Revogação do token de prof_c: não bloqueia agendamento e marca conexao_quebrada=True
         self.oauth_fake.falhar_renovacao_para.add("rt-carla")
-        motor.processar_mensagem("5585900000605", "oi", agora=AGORA_REF)
+        motor.processar_mensagem("5585900000605", "menu", agora=AGORA_REF)
         motor.processar_mensagem("5585900000605", "1", agora=AGORA_REF)  # Corte feminino
         motor.processar_mensagem("5585900000605", "2", agora=AGORA_REF)  # prof_c
         motor.processar_mensagem("5585900000605", "26/12 11:00", agora=AGORA_REF)

@@ -93,7 +93,7 @@ class Etapa7GoogleCalendarEspelhoTests(unittest.TestCase):
         self.repo.fechar()
 
     def _agendar_via_motor(self, horario_str: str = "26/12 10:00") -> str:
-        self.motor.processar_mensagem(TELEFONE_CLIENTE, "oi", agora=AGORA_REF)
+        self.motor.processar_mensagem(TELEFONE_CLIENTE, "menu", agora=AGORA_REF)
         self.motor.processar_mensagem(TELEFONE_CLIENTE, "1", agora=AGORA_REF)  # Corte feminino
         self.motor.processar_mensagem(TELEFONE_CLIENTE, "1", agora=AGORA_REF)  # Profissional A
         self.motor.processar_mensagem(TELEFONE_CLIENTE, horario_str, agora=AGORA_REF)
@@ -212,7 +212,7 @@ class Etapa7GoogleCalendarEspelhoTests(unittest.TestCase):
             self.repo,
             sincronizador_calendario=sinc_desligado,
         )
-        motor.processar_mensagem(TELEFONE_CLIENTE, "oi", agora=AGORA_REF)
+        motor.processar_mensagem(TELEFONE_CLIENTE, "menu", agora=AGORA_REF)
         motor.processar_mensagem(TELEFONE_CLIENTE, "1", agora=AGORA_REF)
         motor.processar_mensagem(TELEFONE_CLIENTE, "1", agora=AGORA_REF)
         motor.processar_mensagem(TELEFONE_CLIENTE, "26/12 10:00", agora=AGORA_REF)

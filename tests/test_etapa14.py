@@ -174,17 +174,19 @@ class Etapa14PainelProximosECatalogoTests(unittest.TestCase):
 
     def test_menu_numerado_tem_atendente_como_opcao_10_e_saudacao_acolhedora(self) -> None:
         motor = MotorConversa(self.config, self.repo)
-        r = motor.processar_mensagem("5585999991414", "oi", agora=HOJE_REF)
+        r_saud = motor.processar_mensagem("5585999991414", "oi", agora=HOJE_REF)
+        self.assertEqual(r_saud.estado, "aguardando_intencao")
+        self.assertEqual(r_saud.opcoes, [])
+        self.assertIn("Studio Fabiana Rocha", r_saud.texto)
+        self.assertIn("assistente virtual", r_saud.texto.lower())
 
+        r = motor.processar_mensagem("5585999991414", "menu", agora=HOJE_REF)
         self.assertEqual(r.estado, "escolhendo_servico")
         self.assertEqual(len(r.opcoes), 10)
         self.assertEqual(r.opcoes[-1].numero, 10)
         self.assertEqual(r.opcoes[-1].id, "humano")
         self.assertEqual(r.opcoes[-1].label, "Falar com uma atendente")
         self.assertIn("10. Falar com uma atendente", r.texto)
-        self.assertIn("Studio Fabiana Rocha", r.texto)
-        self.assertIn("assistente virtual", r.texto.lower())
-        self.assertIn("permita-se viver esse momento com a gente", r.texto.lower())
 
         # Escolher opção 10 aciona handoff registrado
         r_handoff = motor.processar_mensagem("5585999991414", "10", agora=HOJE_REF)

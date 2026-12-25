@@ -123,6 +123,7 @@ class MensagemRecebidaWhatsApp:
     texto: str
     interactive_id: str | None = None
     interactive_title: str | None = None
+    nome_contato: str | None = None
 
 
 def _ler_env_obrigatoria(nome: str, env: dict[str, str] | None = None) -> str:
@@ -229,6 +230,23 @@ def extrair_mensagens_webhook(payload: dict[str, Any]) -> list[MensagemRecebidaW
             if not isinstance(raw_messages, list):
                 # Eventos de status (value.statuses) são ignorados aqui
                 continue
+
+            nomes_por_wa_id: dict[str, str] = {}
+            raw_contacts = value.get("contacts")
+            if isinstance(raw_contacts, list):
+                for contato in raw_contacts:
+                    if not isinstance(contato, dict):
+                        continue
+                    wa_id = str(contato.get("wa_id") or "").strip()
+                    perfil = contato.get("profile")
+                    nome_perfil = (
+                        str(perfil.get("name") or "").strip()
+                        if isinstance(perfil, dict)
+                        else ""
+                    )
+                    if wa_id and nome_perfil:
+                        nomes_por_wa_id[wa_id] = nome_perfil
+
             for item in raw_messages:
                 if not isinstance(item, dict):
                     continue
@@ -237,6 +255,7 @@ def extrair_mensagens_webhook(payload: dict[str, Any]) -> list[MensagemRecebidaW
                 tipo = str(item.get("type") or "").strip()
                 if not msg_id or not telefone:
                     continue
+                nome_contato = nomes_por_wa_id.get(telefone)
 
                 if tipo == "text":
                     bloco_texto = item.get("text")
@@ -251,6 +270,7 @@ def extrair_mensagens_webhook(payload: dict[str, Any]) -> list[MensagemRecebidaW
                             telefone=telefone,
                             tipo="text",
                             texto=corpo.strip(),
+                            nome_contato=nome_contato,
                         )
                     )
                 elif tipo == "interactive":
@@ -271,6 +291,7 @@ def extrair_mensagens_webhook(payload: dict[str, Any]) -> list[MensagemRecebidaW
                             texto=reply_title,
                             interactive_id=reply_id or None,
                             interactive_title=reply_title or None,
+                            nome_contato=nome_contato,
                         )
                     )
                 elif tipo == "button":
@@ -286,6 +307,7 @@ def extrair_mensagens_webhook(payload: dict[str, Any]) -> list[MensagemRecebidaW
                                 texto=btn_text,
                                 interactive_id=btn_payload or None,
                                 interactive_title=btn_text or None,
+                                nome_contato=nome_contato,
                             )
                         )
                 else:
@@ -296,6 +318,7 @@ def extrair_mensagens_webhook(payload: dict[str, Any]) -> list[MensagemRecebidaW
                             telefone=telefone,
                             tipo=tipo or "desconhecido",
                             texto="",
+                            nome_contato=nome_contato,
                         )
                     )
     return mensagens
@@ -652,6 +675,7 @@ def registrar_rotas_webhook(
                 entrada,
                 agora=agora_atual,
                 message_id=msg.message_id,
+                nome_cliente=msg.nome_contato,
             )
             if resposta.duplicada:
                 duplicadas += 1

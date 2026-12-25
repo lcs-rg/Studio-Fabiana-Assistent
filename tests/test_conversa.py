@@ -40,14 +40,14 @@ class FluxoConversaTests(unittest.TestCase):
         data_hora: str = "19/12 10:00",
         agora: datetime = AGORA_REF,
     ):
-        self.motor.processar_mensagem(telefone, "oi", agora=agora)
+        self.motor.processar_mensagem(telefone, "menu", agora=agora)
         self.motor.processar_mensagem(telefone, servico_opcao, agora=agora)
         self.motor.processar_mensagem(telefone, prof_opcao, agora=agora)
         self.motor.processar_mensagem(telefone, data_hora, agora=agora)
         return self.motor.processar_mensagem(telefone, "1", agora=agora)
 
     def test_caminho_feliz_confirma_e_notifica_recepcao_exatamente_uma_vez(self) -> None:
-        r1 = self.motor.processar_mensagem("5511900000001", "oi", agora=AGORA_REF)
+        r1 = self.motor.processar_mensagem("5511900000001", "menu", agora=AGORA_REF)
         self.assertEqual(r1.estado, "escolhendo_servico")
         self.assertEqual(len(r1.opcoes), 10)
         self.assertNotIn("R$", r1.texto)  # preco: null -> bot não fala de preço
@@ -86,7 +86,7 @@ class FluxoConversaTests(unittest.TestCase):
         self._agendar_direto("5511900000001", data_hora="19/12 10:00")
 
         # Cliente 2 pede corte_feminino com prof_a às 10:00 -> conflito
-        self.motor.processar_mensagem("5511900000002", "oi", agora=AGORA_REF)
+        self.motor.processar_mensagem("5511900000002", "menu", agora=AGORA_REF)
         self.motor.processar_mensagem("5511900000002", "1", agora=AGORA_REF)  # corte_feminino
         self.motor.processar_mensagem("5511900000002", "1", agora=AGORA_REF)  # prof_a
         r_conflito = self.motor.processar_mensagem("5511900000002", "19/12 10:00", agora=AGORA_REF)
@@ -117,7 +117,7 @@ class FluxoConversaTests(unittest.TestCase):
         # Cliente 1 ocupa prof_a às 10:00 (60 min + 10 min respiro -> até 11:10; almoço 12:00-13:00)
         self._agendar_direto("5511900000001", data_hora="19/12 10:00")
 
-        self.motor.processar_mensagem("5511900000002", "oi", agora=AGORA_REF)
+        self.motor.processar_mensagem("5511900000002", "menu", agora=AGORA_REF)
         self.motor.processar_mensagem("5511900000002", "1", agora=AGORA_REF)  # corte_feminino
         self.motor.processar_mensagem("5511900000002", "1", agora=AGORA_REF)  # prof_a
         r_conflito = self.motor.processar_mensagem("5511900000002", "19/12 10:00", agora=AGORA_REF)
@@ -249,7 +249,7 @@ class FluxoConversaTests(unittest.TestCase):
         self.assertNotEqual(ativos_c1[0].codigo, original.codigo)
 
     def test_fora_do_fluxo_responde_basico_e_handoff_por_insistencia(self) -> None:
-        self.motor.processar_mensagem("5511900000003", "oi", agora=AGORA_REF)
+        self.motor.processar_mensagem("5511900000003", "menu", agora=AGORA_REF)
 
         # 1ª fora do fluxo: expediente -> responde só da config e mantém fluxo
         r1 = self.motor.processar_mensagem(
@@ -274,7 +274,7 @@ class FluxoConversaTests(unittest.TestCase):
         self.assertNotIn("R$", r2.texto)
 
     def test_handoff_por_nao_entendimento_duas_vezes(self) -> None:
-        self.motor.processar_mensagem("5511900000004", "oi", agora=AGORA_REF)
+        self.motor.processar_mensagem("5511900000004", "menu", agora=AGORA_REF)
 
         r1 = self.motor.processar_mensagem("5511900000004", "blablabla", agora=AGORA_REF)
         self.assertEqual(r1.estado, "escolhendo_servico")
@@ -287,7 +287,7 @@ class FluxoConversaTests(unittest.TestCase):
         self.assertEqual(len(self.repo.listar_handoffs(apenas_pendentes=True)), 1)
 
     def test_handoff_imediato_por_comando_humano_de_qualquer_estado(self) -> None:
-        self.motor.processar_mensagem("5511900000005", "oi", agora=AGORA_REF)
+        self.motor.processar_mensagem("5511900000005", "menu", agora=AGORA_REF)
         self.motor.processar_mensagem("5511900000005", "1", agora=AGORA_REF)  # escolhendo_profissional
         r = self.motor.processar_mensagem("5511900000005", "humano", agora=AGORA_REF)
         self.assertEqual(r.estado, "aguardando_humano")
@@ -303,7 +303,7 @@ class FluxoConversaTests(unittest.TestCase):
         config_eval = ConfigSalao.model_validate(dados)
         motor_eval = MotorConversa(config=config_eval, repositorio=self.repo)
 
-        motor_eval.processar_mensagem("5511900000006", "oi", agora=AGORA_REF)
+        motor_eval.processar_mensagem("5511900000006", "menu", agora=AGORA_REF)
         r = motor_eval.processar_mensagem("5511900000006", "3", agora=AGORA_REF)  # Coloração
         self.assertEqual(r.estado, "aguardando_humano")
         self.assertIsNotNone(r.handoff)
@@ -311,16 +311,17 @@ class FluxoConversaTests(unittest.TestCase):
         self.assertEqual(len(self.repo.listar_agendamentos()), 0)
 
     def test_sessao_expirada_recomeca_limpa(self) -> None:
-        self.motor.processar_mensagem("5511900000007", "oi", agora=AGORA_REF)
+        self.motor.processar_mensagem("5511900000007", "menu", agora=AGORA_REF)
         r_prof = self.motor.processar_mensagem("5511900000007", "1", agora=AGORA_REF)
         self.assertEqual(r_prof.estado, "escolhendo_profissional")
 
-        # 31 minutos depois (> 30 min de expiração)
+        # 31 minutos depois (> 30 min de expiração) -> saudação curta sem opções
         depois = AGORA_REF + timedelta(minutes=31)
         r_exp = self.motor.processar_mensagem("5511900000007", "1", agora=depois)
         self.assertTrue(r_exp.sessao_expirada)
-        self.assertEqual(r_exp.estado, "escolhendo_servico")
-        self.assertIn("recomeçar", r_exp.texto.lower())
+        self.assertEqual(r_exp.estado, "aguardando_intencao")
+        self.assertEqual(r_exp.opcoes, [])
+        self.assertIn("paramos por aqui", r_exp.texto.lower())
         self.assertNotIn("expirou", r_exp.texto.lower())
 
     def test_fuso_horario_iana_usado_no_relogio_padrao(self) -> None:
@@ -329,7 +330,7 @@ class FluxoConversaTests(unittest.TestCase):
         self.assertEqual(self.config.salao.fuso_horario, "America/Fortaleza")
 
     def test_menu_inicial_exibe_opcao_atendente_e_servicos_em_1_a_n(self) -> None:
-        r = self.motor.processar_mensagem("5511900000008", "oi", agora=AGORA_REF)
+        r = self.motor.processar_mensagem("5511900000008", "menu", agora=AGORA_REF)
         n_servicos = len(self.config.servicos)
         self.assertEqual(len(r.opcoes), n_servicos + 1)
         for idx, srv in enumerate(self.config.servicos, start=1):
@@ -342,7 +343,7 @@ class FluxoConversaTests(unittest.TestCase):
         self.assertIn(f"{n_servicos + 1}. Falar com uma atendente", r.texto)
 
     def test_escolher_opcao_numerada_atendente_gera_handoff(self) -> None:
-        r_menu = self.motor.processar_mensagem("5511900000009", "oi", agora=AGORA_REF)
+        r_menu = self.motor.processar_mensagem("5511900000009", "menu", agora=AGORA_REF)
         numero_atendente = str(len(self.config.servicos) + 1)
         self.assertEqual(r_menu.estado, "escolhendo_servico")
 
@@ -364,7 +365,7 @@ class FluxoConversaTests(unittest.TestCase):
         self.assertIn("assistente virtual", r.texto.lower())
 
     def test_handoff_dentro_e_fora_do_expediente_calcula_expectativa(self) -> None:
-        # Dentro do expediente: sexta 18/12/2026 às 14:00 (expediente 09:00–19:00)
+        # Dentro do expediente: sexta 18/12/2026 às 14:00 (expediente 09:00–18:00)
         dentro = datetime(2026, 12, 18, 14, 0)
         r_dentro = self.motor.processar_mensagem("5511900000011", "humano", agora=dentro)
         self.assertEqual(r_dentro.estado, "aguardando_humano")
@@ -387,7 +388,7 @@ class FluxoConversaTests(unittest.TestCase):
 
     def test_apos_handoff_bot_silencia_sem_duplicar_e_menu_retoma(self) -> None:
         tel = "5511900000014"
-        self.motor.processar_mensagem(tel, "oi", agora=AGORA_REF)
+        self.motor.processar_mensagem(tel, "menu", agora=AGORA_REF)
         self.motor.processar_mensagem(tel, "1", agora=AGORA_REF)  # Corte feminino
         r_h = self.motor.processar_mensagem(tel, "atendente", agora=AGORA_REF)
         self.assertEqual(r_h.estado, "aguardando_humano")
@@ -415,7 +416,7 @@ class FluxoConversaTests(unittest.TestCase):
 
     def test_confirmacao_traz_codigo_resumo_e_instrucoes_cancelar_remarcar(self) -> None:
         tel = "5511900000015"
-        self.motor.processar_mensagem(tel, "oi", agora=AGORA_REF)
+        self.motor.processar_mensagem(tel, "menu", agora=AGORA_REF)
         self.motor.processar_mensagem(tel, "1", agora=AGORA_REF)
         self.motor.processar_mensagem(tel, "1", agora=AGORA_REF)
         self.motor.processar_mensagem(tel, "19/12 10:00", agora=AGORA_REF)

@@ -229,6 +229,12 @@ def registrar_rotas_vonage_sandbox(
         remetente = str(payload.get("from") or "").strip()
         texto = str(payload.get("text") or "").strip()
         message_uuid = str(payload.get("message_uuid") or "").strip()
+        bloco_perfil = payload.get("profile")
+        nome_perfil = (
+            str(bloco_perfil.get("name") or "").strip()
+            if isinstance(bloco_perfil, dict)
+            else ""
+        ) or str(payload.get("from_name") or "").strip() or None
 
         if not remetente or not message_uuid:
             return JSONResponse(
@@ -242,6 +248,7 @@ def registrar_rotas_vonage_sandbox(
             texto,
             agora=agora_atual,
             message_id=message_uuid,
+            nome_cliente=nome_perfil,
         )
         if resposta.duplicada:
             return JSONResponse(
