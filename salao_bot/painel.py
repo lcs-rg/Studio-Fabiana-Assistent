@@ -15,10 +15,11 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from salao_bot.config import ConfigSalao, carregar_config_salao, dia_semana_de_data
 from salao_bot.conversa import agora_no_fuso_salao
+from salao_bot.ics_feed import gerar_feed_ics, gerar_link_google_calendar
 from salao_bot.google_oauth import (
     ClienteGoogleOAuth,
     ClienteGoogleOAuthHTTP,
@@ -125,6 +126,7 @@ def _renderizar_html_painel(
     codigo_aviso: str | None = None,
     convite_link: str | None = None,
     oauth_ativo: bool = False,
+    token_feed: str | None = None,
 ) -> str:
     config_ativa = repo.config_efetiva(config)
     dia_sigla = dia_semana_de_data(data_alvo)
@@ -178,6 +180,21 @@ def _renderizar_html_painel(
             "Profissional reativada na agenda.</div>"
         )
 
+    # Instrução + link do feed ICS no topo do card Próximos agendamentos
+    tok_ics = token_feed or token
+    if tok_ics:
+        url_feed_ics = f"/agenda.ics?{urlencode({'token': tok_ics})}"
+        bloco_feed_ics = (
+            f'<div class="meta" data-feed-ics="true" style="margin-bottom:12px;padding:10px 12px;'
+            f'border-radius:12px;background:var(--surface-2, rgba(68,104,251,0.06));line-height:1.45">'
+            f'<strong>Google Agenda (assinatura):</strong> em <em>Outras agendas &rarr; Adicionar por URL</em>, '
+            f'use <a href="{html.escape(url_feed_ics)}">{html.escape(url_feed_ics)}</a>. '
+            f'A assinatura atualiza periodicamente no Google Agenda.'
+            f"</div>"
+        )
+    else:
+        bloco_feed_ics = ""
+
     # Card de próximos agendamentos confirmados (visível em qualquer data selecionada)
     if proximos_agendamentos:
         itens_proximos = []
@@ -186,6 +203,16 @@ def _renderizar_html_painel(
             nome_prof = profs_por_id.get(ag.profissional_id, ag.profissional_id)
             tel_mascarado = mascarar_telefone(ag.telefone)
             link_dia = _url_painel(token, ag.inicio.date())
+            link_gcal = gerar_link_google_calendar(
+                nome_salao=config_ativa.salao.nome,
+                servico_nome=nome_srv,
+                profissional_nome=nome_prof,
+                inicio=ag.inicio,
+                duracao_minutos=ag.duracao_minutos,
+                codigo=ag.codigo,
+                telefone_mascarado=tel_mascarado,
+                fuso_horario=config_ativa.salao.fuso_horario,
+            )
             itens_proximos.append(
                 f"""
                 <div class="agendamento" data-proximo-codigo="{html.escape(ag.codigo)}" data-proximo-data="{ag.inicio.date().isoformat()}">
@@ -199,7 +226,10 @@ def _renderizar_html_painel(
                       </div>
                     </div>
                   </div>
-                  <a class="btn btn-secundario" href="{html.escape(link_dia)}">Abrir dia</a>
+                  <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+                    <a class="btn btn-secundario" href="{html.escape(link_dia)}">Abrir dia</a>
+                    <a class="btn btn-secundario" data-gcal-link="true" href="{html.escape(link_gcal)}" target="_blank" rel="noopener">Adicionar ao Google Agenda</a>
+                  </div>
                 </div>
                 """
             )
@@ -210,19 +240,21 @@ def _renderizar_html_painel(
             <h2 class="card-titulo">Próximos agendamentos</h2>
             <span class="pill pill-accent" data-proximos-count="true">{len(proximos_agendamentos)}</span>
           </div>
+          {bloco_feed_ics}
           <div class="timeline">
             {''.join(itens_proximos)}
           </div>
         </section>
         """
     else:
-        secao_proximos = """
+        secao_proximos = f"""
         <section class="card" data-card-proximos="true" aria-label="Próximos agendamentos">
           <div class="eyebrow">PRÓXIMOS</div>
           <div class="card-header">
             <h2 class="card-titulo">Próximos agendamentos</h2>
             <span class="pill" data-proximos-count="true">0</span>
           </div>
+          {bloco_feed_ics}
           <p class="vazio">Nenhum agendamento futuro confirmado no momento.</p>
         </section>
         """
@@ -317,6 +349,16 @@ def _renderizar_html_painel(
                 fim_ag = ag.inicio + timedelta(minutes=ag.duracao_minutos)
                 cancel_url = f"/painel/cancelar/{ag.codigo}?{_qs_acao(token, data_alvo)}"
                 tel_mascarado = mascarar_telefone(ag.telefone)
+                link_gcal = gerar_link_google_calendar(
+                    nome_salao=config_ativa.salao.nome,
+                    servico_nome=nome_srv,
+                    profissional_nome=prof.nome,
+                    inicio=ag.inicio,
+                    duracao_minutos=ag.duracao_minutos,
+                    codigo=ag.codigo,
+                    telefone_mascarado=tel_mascarado,
+                    fuso_horario=config_ativa.salao.fuso_horario,
+                )
                 itens_html.append(
                     f"""
                     <div class="agendamento" data-codigo="{html.escape(ag.codigo)}" data-cliente="{html.escape(ag.telefone)}">
@@ -332,9 +374,12 @@ def _renderizar_html_painel(
                           </div>
                         </div>
                       </div>
-                      <form method="post" action="{html.escape(cancel_url)}">
-                        <button type="submit" class="btn btn-perigo">Cancelar pelo salão</button>
-                      </form>
+                      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+                        <a class="btn btn-secundario" data-gcal-link="true" href="{html.escape(link_gcal)}" target="_blank" rel="noopener">Adicionar ao Google Agenda</a>
+                        <form method="post" action="{html.escape(cancel_url)}">
+                          <button type="submit" class="btn btn-perigo">Cancelar pelo salão</button>
+                        </form>
+                      </div>
                     </div>
                     """
                 )
@@ -637,7 +682,8 @@ def criar_app_painel(
                 detail="Acesso não autorizado. Use o link completo com o token do painel.",
             )
 
-        hoje = agora_no_fuso_salao(cfg).date()
+        agora_salao = relogio() if callable(relogio) else agora_no_fuso_salao(cfg)
+        hoje = agora_salao.date()
         if data:
             try:
                 data_alvo = date.fromisoformat(data)
@@ -659,8 +705,47 @@ def criar_app_painel(
             codigo_aviso=codigo,
             convite_link=convite_link,
             oauth_ativo=oauth_ativo and sessao_mgr is not None,
+            token_feed=tok_usado or token_esperado,
         )
         return HTMLResponse(content=conteudo, status_code=200)
+
+    @app.get("/agenda.ics")
+    def feed_agenda_ics(
+        token: str | None = Query(default=None),
+    ) -> Response:
+        """Feed iCalendar assinável (RFC 5545) protegido por `PANEL_TOKEN`."""
+        if not token_esperado:
+            raise HTTPException(
+                status_code=401,
+                detail="Feed ICS indisponível: configure PANEL_TOKEN.",
+            )
+        _validar_token(token, token_esperado)
+
+        agora_salao = relogio() if callable(relogio) else agora_no_fuso_salao(cfg)
+        inicio_hoje = datetime.combine(agora_salao.date(), time.min)
+        ate_90_dias = inicio_hoje + timedelta(days=90, hours=23, minutes=59, seconds=59)
+
+        agendamentos = repo.listar_proximos_agendamentos(
+            inicio_hoje,
+            limite=None,
+            ate=ate_90_dias,
+        )
+        config_ativa = repo.config_efetiva(cfg)
+        nomes_profs = {p.id: p.nome for p in repo.listar_profissionais(apenas_ativas=False)}
+        conteudo_ics = gerar_feed_ics(
+            config=config_ativa,
+            agendamentos=agendamentos,
+            nomes_profissionais=nomes_profs,
+        )
+        return Response(
+            content=conteudo_ics,
+            status_code=200,
+            media_type="text/calendar; charset=utf-8",
+            headers={
+                "Content-Disposition": 'inline; filename="agenda.ics"',
+                "Cache-Control": "no-cache",
+            },
+        )
 
     @app.post("/painel/cancelar/{codigo}")
     def cancelar_pelo_salao(
