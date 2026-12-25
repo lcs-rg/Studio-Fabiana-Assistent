@@ -258,6 +258,17 @@ def registrar_rotas_vonage_sandbox(
 
         if resposta.texto.strip():
             cliente_vonage.enviar_texto(remetente, resposta.texto)
+
+        # Varredura oportunista de conversas inativas (Etapa 18) sem bloquear o webhook atual
+        for tel_inativo, msg_enc in motor.encerrar_conversas_inativas(
+            agora=agora_atual,
+            excluir_telefone=remetente,
+        ):
+            try:
+                cliente_vonage.enviar_texto(tel_inativo, msg_enc)
+            except Exception as exc:
+                logger.warning("Falha ao enviar encerramento por inatividade (Vonage): %s", exc)
+
         return JSONResponse(
             status_code=200,
             content={"status": "ok", "processadas": 1, "duplicadas": 0},

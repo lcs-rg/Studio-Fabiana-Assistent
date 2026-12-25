@@ -162,6 +162,13 @@ def criar_app_servidor(
             cliente_vonage=cli_vonage,
             relogio=relogio,
         )
+        _registrar_rota_encerrar_inativas(
+            app,
+            motor=motor,
+            enviar_texto=cli_vonage.enviar_texto,
+            panel_token=panel_token,
+            relogio=relogio,
+        )
         return app
 
     # Modo padrão: Meta WhatsApp Cloud API (`CANAL_WHATSAPP=meta`)
@@ -205,5 +212,46 @@ def criar_app_servidor(
         app_secret=app_secret,
         relogio=relogio,
     )
+    _registrar_rota_encerrar_inativas(
+        app,
+        motor=motor,
+        enviar_texto=cliente.enviar_texto,
+        panel_token=panel_token,
+        relogio=relogio,
+    )
 
     return app
+
+
+def _registrar_rota_encerrar_inativas(
+    app: FastAPI,
+    *,
+    motor: MotorConversa,
+    enviar_texto: Callable[[str, str], object],
+    panel_token: str | None,
+    relogio: Callable[[], datetime] | None,
+) -> None:
+    """Rota interna `POST /interno/encerrar-inativas` (protegida por PANEL_TOKEN) para cron opcional."""
+    import hmac
+    from fastapi import HTTPException, Query
+
+    token_esperado = (
+        panel_token
+        if panel_token is not None
+        else (os.environ.get("PANEL_TOKEN") or "").strip()
+    )
+
+    @app.post("/interno/encerrar-inativas")
+    def encerrar_inativas_interno(token: str | None = Query(default=None)) -> dict[str, int]:
+        if not token_esperado or not token or not hmac.compare_digest(token, token_esperado):
+            raise HTTPException(status_code=401, detail="Acesso não autorizado.")
+        agora_atual = relogio() if relogio is not None else None
+        disparos = motor.encerrar_conversas_inativas(agora=agora_atual)
+        enviadas = 0
+        for tel, msg in disparos:
+            try:
+                enviar_texto(tel, msg)
+                enviadas += 1
+            except Exception:
+                pass
+        return {"encerradas": len(disparos), "enviadas": enviadas}

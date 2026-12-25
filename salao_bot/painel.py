@@ -493,6 +493,48 @@ def _renderizar_html_painel(
         </section>
         """
 
+    # Avaliações do atendimento (1-5, Etapa 18 — sem telefone completo)
+    media_av, total_av = repo.resumo_avaliacoes()
+    avaliacoes_recentes = repo.listar_avaliacoes(limite=10)
+    if avaliacoes_recentes:
+        itens_av = []
+        for av in avaliacoes_recentes:
+            tag_ag = "Agendou" if av.houve_agendamento else "Sem agendamento"
+            tag_rag = (
+                "RAG respondeu"
+                if av.duvida_rag_respondida is True
+                else "RAG não soube"
+                if av.duvida_rag_respondida is False
+                else "Sem dúvida RAG"
+            )
+            itens_av.append(
+                f"<li><strong>Nota {av.nota}/5</strong> · {av.criado_em.strftime('%d/%m %H:%M')} · "
+                f"{html.escape(av.telefone_mascarado)} "
+                f"<span class=\"meta\">({tag_ag} · {tag_rag})</span></li>"
+            )
+        media_str = f"{media_av:.1f}".replace(".", ",") if media_av is not None else "—"
+        secao_avaliacoes = f"""
+        <section class="card" data-card-avaliacoes="true" aria-label="Avaliações do atendimento">
+          <div class="eyebrow">AVALIAÇÕES</div>
+          <div class="card-header">
+            <h2 class="card-titulo">Avaliações do atendimento</h2>
+            <span class="pill pill-accent" data-avaliacoes-media="true">Média {media_str}/5 ({total_av})</span>
+          </div>
+          <ul class="lista-notifs">{''.join(itens_av)}</ul>
+        </section>
+        """
+    else:
+        secao_avaliacoes = """
+        <section class="card" data-card-avaliacoes="true" aria-label="Avaliações do atendimento">
+          <div class="eyebrow">AVALIAÇÕES</div>
+          <div class="card-header">
+            <h2 class="card-titulo">Avaliações do atendimento</h2>
+            <span class="pill" data-avaliacoes-media="true">0</span>
+          </div>
+          <p class="vazio">Nenhuma avaliação registrada ainda.</p>
+        </section>
+        """
+
     ontem = hoje - timedelta(days=1)
     amanha = hoje + timedelta(days=1)
     cls_ontem = "seg-btn ativo" if data_alvo == ontem else "seg-btn"
@@ -561,6 +603,7 @@ def _renderizar_html_painel(
         <div class="coluna-stack">
           {secao_proximos}
           {secao_handoff}
+          {secao_avaliacoes}
           {secao_duvidas_rag}
           {secao_notif}
         </div>

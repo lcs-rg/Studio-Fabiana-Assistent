@@ -689,6 +689,14 @@ def registrar_rotas_webhook(
             cliente_whatsapp.enviar_payload(payload_saida)
             processadas += 1
 
+        # Varredura oportunista de conversas inativas (Etapa 18) sem bloquear o webhook atual
+        agora_varredura = relogio() if relogio is not None else None
+        for tel_inativo, msg_enc in motor.encerrar_conversas_inativas(agora=agora_varredura):
+            try:
+                cliente_whatsapp.enviar_texto(tel_inativo, msg_enc)
+            except Exception as exc:
+                logger.warning("Falha ao enviar encerramento por inatividade (Meta): %s", exc)
+
         return JSONResponse(
             status_code=200,
             content={

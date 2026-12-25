@@ -62,6 +62,14 @@ _COMANDOS_ABRIR_MENU = {
     "opcoes",
 }
 
+MENSAGEM_ENCERRAMENTO_INATIVIDADE = (
+    "Observamos que não houve mais interação no chat, e por isso vamos finalizar "
+    "o atendimento por aqui. Mas fique à vontade para nos procurar caso precise de "
+    "qualquer coisa.\n\n"
+    "Atendimento finalizado! Digite uma nota de 1 a 5 para avaliar o atendimento, "
+    "sendo 5 a melhor pontuação. Contamos com sua opinião!"
+)
+
 
 def _extrair_primeiro_nome(nome_bruto: str | None) -> str | None:
     """Extrai o primeiro nome legível do perfil WhatsApp (ignora números/símbolos)."""
@@ -283,7 +291,7 @@ class MotorConversa:
         config: ConfigSalao,
         repositorio: RepositorioSQLite,
         *,
-        expiracao_sessao_minutos: int = 30,
+        expiracao_sessao_minutos: int | None = None,
         notificador: NotificadorRecepcao | None = None,
         sincronizador_calendario: Any | None = None,
         indice_rag: IndiceRAGLocal | None = None,
@@ -291,7 +299,11 @@ class MotorConversa:
         self._config_base = config
         self.repo = repositorio
         self.repo.semear_profissionais_se_vazio(config)
-        self.expiracao_sessao_minutos = expiracao_sessao_minutos
+        self.expiracao_sessao_minutos = (
+            expiracao_sessao_minutos
+            if expiracao_sessao_minutos is not None
+            else config.regras.inatividade_encerramento_minutos
+        )
         self.notificador: NotificadorRecepcao = notificador or NotificadorLogPainel()
         self.sincronizador_calendario = sincronizador_calendario
         self.rag: IndiceRAGLocal = (
@@ -299,6 +311,38 @@ class MotorConversa:
             if indice_rag is not None
             else IndiceRAGLocal(nome_salao=config.salao.nome)
         )
+
+    def encerrar_conversas_inativas(
+        self,
+        *,
+        agora: datetime | None = None,
+        excluir_telefone: str | None = None,
+    ) -> list[tuple[str, str]]:
+        """Encerra conversas sem interação além do tempo configurado e pede nota 1-5 uma única vez.
+
+        Não encerra conversas em `aguardando_humano`, conversas ativas dentro do
+        prazo de inatividade nem conversas que já receberam pedido de avaliação.
+        """
+        ref_agora = _normalizar_naive(agora or agora_no_fuso_salao(self.config))
+        elegiveis = self.repo.listar_sessoes_para_encerrar(
+            agora=ref_agora,
+            inatividade_minutos=self.expiracao_sessao_minutos,
+            excluir_telefone=excluir_telefone,
+        )
+        disparos: list[tuple[str, str]] = []
+        for sessao in elegiveis:
+            dados_avaliacao: dict[str, Any] = {
+                "houve_agendamento": bool(sessao.dados.get("houve_agendamento")),
+            }
+            if "duvida_rag_respondida" in sessao.dados:
+                dados_avaliacao["duvida_rag_respondida"] = sessao.dados["duvida_rag_respondida"]
+            if sessao.dados.get("nome_cliente"):
+                dados_avaliacao["nome_cliente"] = sessao.dados["nome_cliente"]
+            sessao.estado = "aguardando_avaliacao"
+            sessao.dados = dados_avaliacao
+            self.repo.salvar_sessao(sessao, ref_agora)
+            disparos.append((sessao.telefone, MENSAGEM_ENCERRAMENTO_INATIVIDADE))
+        return disparos
 
     @property
     def config(self) -> ConfigSalao:
@@ -437,8 +481,13 @@ class MotorConversa:
             )
 
         if texto_norm in {"menu", "/menu", "inicio", "recomecar", "voltar ao inicio"}:
+            dados_preservados: dict[str, Any] = {}
+            if primeiro_nome:
+                dados_preservados["nome_cliente"] = primeiro_nome
+            if "duvida_rag_respondida" in sessao.dados:
+                dados_preservados["duvida_rag_respondida"] = sessao.dados["duvida_rag_respondida"]
             sessao.estado = "inicio"
-            sessao.dados = {}
+            sessao.dados = dados_preservados
             return self._iniciar_agendamento(
                 sessao=sessao,
                 agora=ref_agora,
@@ -459,6 +508,7 @@ class MotorConversa:
         handlers = {
             "inicio": self._estado_inicio,
             "aguardando_intencao": self._estado_aguardando_intencao,
+            "aguardando_avaliacao": self._estado_aguardando_avaliacao,
             "escolhendo_servico": self._estado_escolhendo_servico,
             "escolhendo_profissional": self._estado_escolhendo_profissional,
             "escolhendo_dia": self._estado_escolhendo_dia,
@@ -884,10 +934,13 @@ class MotorConversa:
         sessao_expirada: bool = False,
     ) -> RespostaBot:
         nome_guardado = sessao.dados.get("nome_cliente")
+        rag_guardado = sessao.dados.get("duvida_rag_respondida")
         sessao.estado = "escolhendo_servico"
         sessao.dados = {"erros_consecutivos": 0, "fora_do_fluxo_count": 0}
         if nome_guardado:
             sessao.dados["nome_cliente"] = nome_guardado
+        if rag_guardado is not None:
+            sessao.dados["duvida_rag_respondida"] = rag_guardado
         prompt, opcoes = self._prompt_servicos()
         partes = [p for p in (prefixo, prompt) if p]
         return self._salvar_e_responder(
@@ -906,6 +959,43 @@ class MotorConversa:
         agora: datetime,
     ) -> RespostaBot:
         # Primeira mensagem de conversa nova: apenas saudação curta com primeiro nome (sem opções).
+        return self._saudacao_curta(
+            sessao=sessao,
+            agora=agora,
+            nome_cliente=sessao.dados.get("nome_cliente"),
+        )
+
+    def _estado_aguardando_avaliacao(
+        self,
+        sessao: SessaoConversa,
+        texto_limpo: str,
+        texto_norm: str,
+        agora: datetime,
+    ) -> RespostaBot:
+        if texto_norm in {"1", "2", "3", "4", "5"}:
+            nota = int(texto_norm)
+            tel_mascarado = mascarar_telefone(sessao.telefone)
+            self.repo.registrar_avaliacao(
+                telefone_mascarado=tel_mascarado,
+                nota=nota,
+                houve_agendamento=bool(sessao.dados.get("houve_agendamento")),
+                duvida_rag_respondida=sessao.dados.get("duvida_rag_respondida"),
+                agora=agora,
+            )
+            nome_guardado = sessao.dados.get("nome_cliente")
+            sessao.estado = "inicio"
+            sessao.dados = {"nome_cliente": nome_guardado} if nome_guardado else {}
+            return self._salvar_e_responder(
+                sessao,
+                agora,
+                texto=(
+                    f"Muito obrigado(a) pela sua avaliação! Sua opinião ajuda a melhorar "
+                    f"cada vez mais o atendimento do {self.config.salao.nome}."
+                ),
+                opcoes=[],
+            )
+
+        # Nota fora de 1-5 ou outra mensagem: não registra avaliação e inicia conversa nova
         return self._saudacao_curta(
             sessao=sessao,
             agora=agora,
@@ -944,6 +1034,7 @@ class MotorConversa:
 
         sessao.dados["erros_intencao"] = 0
         resp_rag = self.rag.responder(texto_limpo)
+        sessao.dados["duvida_rag_respondida"] = resp_rag.respondida
         tel_mascarado = mascarar_telefone(sessao.telefone)
         self.repo.registrar_duvida_rag(
             telefone_mascarado=tel_mascarado,
@@ -1579,8 +1670,17 @@ class MotorConversa:
             else "✨ Agendamento confirmado!"
         )
 
+        nome_guardado = sessao.dados.get("nome_cliente")
+        rag_guardado = sessao.dados.get("duvida_rag_respondida")
         sessao.estado = "inicio"
-        sessao.dados = {}
+        sessao.dados = {
+            "houve_agendamento": True,
+            "conversa_ativa_para_encerrar": True,
+        }
+        if nome_guardado:
+            sessao.dados["nome_cliente"] = nome_guardado
+        if rag_guardado is not None:
+            sessao.dados["duvida_rag_respondida"] = rag_guardado
         texto = (
             f"{titulo}\n"
             f"- Código: {agendamento.codigo}\n"

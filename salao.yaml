@@ -14,6 +14,7 @@ regras:
   janela_maxima_dias: 30           # marcação até 30 dias à frente
   cancelamento_limite_horas: 3     # cancelamento pela conversa até 3h antes
   passo_grade_minutos: 15          # granularidade dos horários ofertados (ex.: 09:00, 09:15...)
+  inatividade_encerramento_minutos: 30 # tempo sem interação para encerrar chat e pedir avaliação (1-5)
 
 # [INSTAGRAM] Expediente provisório (@studiofabianarocha): seg–sáb 09:00–18:00, domingo fechado
 # (será confirmado/ajustado no levantamento real com a dona)

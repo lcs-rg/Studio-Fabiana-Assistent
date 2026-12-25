@@ -279,5 +279,139 @@ class Etapa18SaudacaoERAGTests(unittest.TestCase):
         self.assertIn("menu", resp_disp.texto.lower())
 
 
+class Etapa18InatividadeAvaliacaoTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = carregar_config_salao(SALAO_YAML)
+        self.repo = RepositorioSQLite(":memory:")
+        self.motor = MotorConversa(self.config, self.repo)
+
+    def tearDown(self) -> None:
+        self.repo.fechar()
+
+    def test_inatividade_dispara_encerramento_uma_unica_vez_e_nota_valida_registra_e_aparece_no_painel(
+        self,
+    ) -> None:
+        from datetime import timedelta
+
+        tel = "5585988881820"
+        # Cliente tira dúvida via RAG e agenda
+        self.motor.processar_mensagem(tel, "oi", agora=AGORA_REF, nome_cliente="Lucas")
+        self.motor.processar_mensagem(tel, "Qual o horário de funcionamento?", agora=AGORA_REF)
+        self.motor.processar_mensagem(tel, "menu", agora=AGORA_REF)
+        self.motor.processar_mensagem(tel, "1", agora=AGORA_REF)
+        self.motor.processar_mensagem(tel, "1", agora=AGORA_REF)
+        self.motor.processar_mensagem(tel, "26/12 11:00", agora=AGORA_REF)
+        r_conf = self.motor.processar_mensagem(tel, "1", agora=AGORA_REF)
+        self.assertIn("Agendamento confirmado!", r_conf.texto)
+
+        # 10 min após confirmação -> conversa ainda ativa, NÃO encerra
+        self.assertEqual(
+            self.motor.encerrar_conversas_inativas(agora=AGORA_REF + timedelta(minutes=10)),
+            [],
+        )
+
+        # 31 min após última interação -> dispara encerramento + pedido de nota 1-5 uma vez
+        disparos = self.motor.encerrar_conversas_inativas(agora=AGORA_REF + timedelta(minutes=31))
+        self.assertEqual(len(disparos), 1)
+        self.assertEqual(disparos[0][0], tel)
+        self.assertIn("Atendimento finalizado!", disparos[0][1])
+        self.assertIn("nota de 1 a 5", disparos[0][1])
+
+        # Nova varredura depois (se cliente não respondeu) NÃO repete o pedido
+        self.assertEqual(
+            self.motor.encerrar_conversas_inativas(agora=AGORA_REF + timedelta(minutes=90)),
+            [],
+        )
+
+        # Cliente responde nota 5 -> agradece curto e registra com metadados corretos
+        r_nota = self.motor.processar_mensagem(tel, "5", agora=AGORA_REF + timedelta(minutes=35))
+        self.assertIn("obrigado", r_nota.texto.lower())
+        self.assertEqual(r_nota.opcoes, [])
+
+        avaliacoes = self.repo.listar_avaliacoes(limite=5)
+        self.assertEqual(len(avaliacoes), 1)
+        self.assertEqual(avaliacoes[0].nota, 5)
+        self.assertTrue(avaliacoes[0].houve_agendamento)
+        self.assertTrue(avaliacoes[0].duvida_rag_respondida)
+        self.assertNotIn(tel, avaliacoes[0].telefone_mascarado)
+
+        # Painel exibe média e última avaliação sem expor telefone completo
+        app_painel = criar_app_painel(
+            config=self.config,
+            repositorio=self.repo,
+            panel_token="tok-av-18",
+            relogio=lambda: AGORA_REF,
+        )
+        resp = TestClient(app_painel).get("/painel", params={"token": "tok-av-18", "data": "2026-12-26"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('data-card-avaliacoes="true"', resp.text)
+        self.assertIn("Média 5,0/5 (1)", resp.text)
+        self.assertIn("Nota 5/5", resp.text)
+        card_av = resp.text.split('data-card-avaliacoes="true"', 1)[1].split("</section>", 1)[0]
+        self.assertNotIn(tel, card_av)
+
+    def test_nota_invalida_nao_registra_e_trata_como_conversa_nova(self) -> None:
+        from datetime import timedelta
+
+        tel = "5585988881821"
+        self.motor.processar_mensagem(tel, "oi", agora=AGORA_REF, nome_cliente="Carla")
+        disparos = self.motor.encerrar_conversas_inativas(agora=AGORA_REF + timedelta(minutes=35))
+        self.assertEqual(len(disparos), 1)
+
+        # Nota fora de 1-5 ("9") -> não registra e inicia conversa nova com saudação curta
+        r = self.motor.processar_mensagem(tel, "9", agora=AGORA_REF + timedelta(minutes=40))
+        self.assertEqual(self.repo.listar_avaliacoes(), [])
+        self.assertEqual(r.estado, "aguardando_intencao")
+        self.assertEqual(r.opcoes, [])
+        self.assertIn("Olá, Carla!", r.texto)
+
+    def test_aguardando_humano_e_conversa_ativa_nao_encerram(self) -> None:
+        from datetime import timedelta
+
+        tel_handoff = "5585988881822"
+        tel_ativa = "5585988881823"
+
+        self.motor.processar_mensagem(tel_handoff, "atendente", agora=AGORA_REF)
+        self.motor.processar_mensagem(tel_ativa, "oi", agora=AGORA_REF + timedelta(minutes=25))
+
+        # Aos +35 min: tel_handoff está em aguardando_humano (nunca encerra);
+        # tel_ativa teve interação há apenas 10 min (não encerra).
+        disparos = self.motor.encerrar_conversas_inativas(agora=AGORA_REF + timedelta(minutes=35))
+        self.assertEqual(disparos, [])
+
+    def test_rota_interna_encerrar_inativas_exige_token_e_dispara_mensagens(self) -> None:
+        from datetime import timedelta
+
+        from salao_bot.notificacao import NotificadorLogPainel
+        from salao_bot.servidor import criar_app_servidor
+
+        relogio_atual = [AGORA_REF]
+        cli_fake = _ClienteWhatsAppFake()
+        app = criar_app_servidor(
+            config=self.config,
+            repositorio=self.repo,
+            panel_token="tok-cron-18",
+            cliente_whatsapp=cli_fake,
+            notificador=NotificadorLogPainel(),
+            verify_token="ver",
+            app_secret="sec",
+            relogio=lambda: relogio_atual[0],
+        )
+        http = TestClient(app)
+
+        # Sem token -> 401
+        self.assertEqual(http.post("/interno/encerrar-inativas").status_code, 401)
+
+        # Inicia conversa no motor do servidor e avança relógio em 31 min
+        app.state.motor.processar_mensagem("5585988881824", "oi", agora=AGORA_REF)
+        relogio_atual[0] = AGORA_REF + timedelta(minutes=31)
+
+        resp = http.post("/interno/encerrar-inativas", params={"token": "tok-cron-18"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {"encerradas": 1, "enviadas": 1})
+        self.assertEqual(len(cli_fake.enviados), 1)
+        self.assertIn("Atendimento finalizado!", cli_fake.enviados[0]["text"]["body"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -193,6 +193,19 @@ class DuvidaRAGRegistro(BaseModel):
     criado_em: datetime
 
 
+class AvaliacaoRegistro(BaseModel):
+    """Avaliação (1 a 5) registrada após encerramento por inatividade (Etapa 18)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: int
+    telefone_mascarado: str
+    nota: int
+    houve_agendamento: bool
+    duvida_rag_respondida: bool | None = None
+    criado_em: datetime
+
+
 class OutboxCalendarioItem(BaseModel):
     """Item da fila/outbox de sincronização com espelho de agenda (Etapa 7)."""
 
@@ -536,6 +549,18 @@ class RepositorioSQLite:
                 )
                 """
             )
+            self._exec(
+                f"""
+                CREATE TABLE IF NOT EXISTS avaliacoes (
+                    id {pk_auto},
+                    telefone_mascarado TEXT NOT NULL,
+                    nota INTEGER NOT NULL,
+                    houve_agendamento INTEGER NOT NULL DEFAULT 0,
+                    duvida_rag_respondida INTEGER,
+                    criado_em TEXT NOT NULL
+                )
+                """
+            )
 
     def _gerar_codigo_unico(self) -> str:
         for _ in range(20):
@@ -614,7 +639,7 @@ class RepositorioSQLite:
 
         atualizado_em = datetime.fromisoformat(row["atualizado_em"])
         expirou = (
-            row["estado"] not in {"inicio", "aguardando_humano"}
+            row["estado"] not in {"inicio", "aguardando_humano", "aguardando_avaliacao"}
             and (ref_agora - atualizado_em) > timedelta(minutes=expiracao_minutos)
         )
         if expirou:
@@ -1266,6 +1291,125 @@ class RepositorioSQLite:
             )
             for r in rows
         ]
+
+    # --- Encerramento por inatividade e avaliações 1-5 (Etapa 18) ---
+
+    def listar_sessoes_para_encerrar(
+        self,
+        *,
+        agora: datetime,
+        inatividade_minutos: int,
+        excluir_telefone: str | None = None,
+    ) -> list[SessaoConversa]:
+        """Lista sessões inativas elegíveis para encerramento + pedido único de avaliação.
+
+        Exclui:
+        - `aguardando_humano` (handoff em andamento)
+        - `aguardando_avaliacao` (já recebeu pedido de avaliação uma vez)
+        - `inicio` sem flag `conversa_ativa_para_encerrar` (conversa já finalizada)
+        - sessões com última interação mais recente que `inatividade_minutos`
+        """
+        ref_agora = _normalizar_naive(agora)
+        limite_dt = ref_agora - timedelta(minutes=inatividade_minutos)
+        clausulas = [
+            "estado NOT IN ('aguardando_humano', 'aguardando_avaliacao')",
+            "atualizado_em <= ?",
+        ]
+        params: list[Any] = [limite_dt.isoformat()]
+        if excluir_telefone:
+            clausulas.append("telefone != ?")
+            params.append(excluir_telefone)
+
+        with self._lock:
+            rows = self._exec(
+                f"SELECT telefone, estado, dados_json, atualizado_em FROM sessoes WHERE {' AND '.join(clausulas)}",
+                params,
+            ).fetchall()
+
+        elegiveis: list[SessaoConversa] = []
+        for r in rows:
+            dados = json.loads(r["dados_json"])
+            estado = str(r["estado"])
+            if estado == "inicio" and not dados.get("conversa_ativa_para_encerrar"):
+                continue
+            elegiveis.append(
+                SessaoConversa(
+                    telefone=str(r["telefone"]),
+                    estado=estado,
+                    dados=dados,
+                    atualizado_em=datetime.fromisoformat(r["atualizado_em"]),
+                )
+            )
+        return elegiveis
+
+    def registrar_avaliacao(
+        self,
+        *,
+        telefone_mascarado: str,
+        nota: int,
+        houve_agendamento: bool,
+        duvida_rag_respondida: bool | None,
+        agora: datetime,
+    ) -> AvaliacaoRegistro:
+        """Registra nota de 1 a 5 sem expor telefone completo."""
+        if nota < 1 or nota > 5:
+            raise ValueError("Nota de avaliação deve estar entre 1 e 5.")
+        ref_agora = _normalizar_naive(agora)
+        flag_rag = None if duvida_rag_respondida is None else (1 if duvida_rag_respondida else 0)
+        with self._transacao_imediata():
+            av_id = self._insert_returning_id(
+                """
+                INSERT INTO avaliacoes (
+                    telefone_mascarado, nota, houve_agendamento, duvida_rag_respondida, criado_em
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    telefone_mascarado,
+                    int(nota),
+                    1 if houve_agendamento else 0,
+                    flag_rag,
+                    ref_agora.isoformat(),
+                ),
+            )
+        return AvaliacaoRegistro(
+            id=av_id,
+            telefone_mascarado=telefone_mascarado,
+            nota=int(nota),
+            houve_agendamento=bool(houve_agendamento),
+            duvida_rag_respondida=duvida_rag_respondida,
+            criado_em=ref_agora,
+        )
+
+    def listar_avaliacoes(self, *, limite: int = 15) -> list[AvaliacaoRegistro]:
+        with self._lock:
+            rows = self._exec(
+                "SELECT * FROM avaliacoes ORDER BY id DESC LIMIT ?",
+                (limite,),
+            ).fetchall()
+        return [
+            AvaliacaoRegistro(
+                id=r["id"],
+                telefone_mascarado=str(r["telefone_mascarado"]),
+                nota=int(r["nota"]),
+                houve_agendamento=bool(r["houve_agendamento"]),
+                duvida_rag_respondida=(
+                    None if r["duvida_rag_respondida"] is None else bool(r["duvida_rag_respondida"])
+                ),
+                criado_em=datetime.fromisoformat(r["criado_em"]),
+            )
+            for r in rows
+        ]
+
+    def resumo_avaliacoes(self) -> tuple[float | None, int]:
+        """Retorna `(media_notas, total_avaliacoes)`."""
+        with self._lock:
+            row = self._exec(
+                "SELECT AVG(nota) AS media, COUNT(*) AS total FROM avaliacoes"
+            ).fetchone()
+        total = int(row["total"]) if row is not None and row["total"] is not None else 0
+        if total == 0 or row["media"] is None:
+            return None, 0
+        return round(float(row["media"]), 2), total
 
     # --- Espelho de agenda (mapeamento + outbox da Etapa 7) ---
 

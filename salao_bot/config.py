@@ -60,6 +60,7 @@ class RegrasConfig(BaseModel):
     janela_maxima_dias: int = Field(default=30, ge=1, le=365)
     cancelamento_limite_horas: int = Field(default=3, ge=0, le=168)
     passo_grade_minutos: int = Field(default=15, ge=5, le=60)
+    inatividade_encerramento_minutos: int = Field(default=30, ge=1, le=1440)
 
 
 class ServicoConfig(BaseModel):

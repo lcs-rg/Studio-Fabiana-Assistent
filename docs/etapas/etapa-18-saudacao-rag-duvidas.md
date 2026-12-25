@@ -96,3 +96,33 @@ documentos)** do **fluxo de agendamento determinístico**.
    subida do servidor).
 4. Acompanhe o card **Dúvidas recebidas** no painel para identificar perguntas
    que caíram em *Não soube* e transformá-las em novas seções nos `.md`.
+
+---
+
+## Encerramento por inatividade e avaliação (1 a 5)
+
+- **Tempo configurável em `salao.yaml`:** `regras.inatividade_encerramento_minutos`
+  (padrão: `30` minutos).
+- **Regras de disparo (`MotorConversa.encerrar_conversas_inativas`):**
+  - Envia uma única mensagem de encerramento convidando a cliente a digitar uma
+    nota de **1 a 5** e move a sessão para `aguardando_avaliacao`.
+  - **Nunca** encerra conversas em `aguardando_humano` (handoff), conversas
+    ativas dentro do tempo configurado nem sessões que já receberam o pedido de
+    avaliação (não repete se a pessoa não responder).
+  - Resposta de `1` a `5`: agradece curto e grava na tabela `avaliacoes`
+    (`telefone_mascarado`, `nota`, `houve_agendamento`, `duvida_rag_respondida`,
+    `criado_em`), visível no painel no card **Avaliações do atendimento** com
+    média e últimas notas.
+  - Nota fora de 1–5 ou qualquer outra mensagem: não registra avaliação e inicia
+    uma nova conversa com a saudação curta.
+- **Execução sem scheduler externo + limitação honesta:**
+  - **Varredura oportunista:** executada automaticamente ao final de cada
+    webhook recebido (`POST /webhook` e `POST /webhook/vonage`).
+  - **Rota interna opcional:** `POST /interno/encerrar-inativas?token=<PANEL_TOKEN>`
+    pode ser chamada periodicamente por qualquer cron HTTP gratuito (ex.: a cada
+    5 ou 10 minutos).
+  - **Limitação honesta:** sem um cron chamando `/interno/encerrar-inativas` e
+    sem tráfego novo chegando ao webhook (ou se o serviço gratuito do Render
+    hibernar por inatividade), a mensagem de encerramento pode atrasar até a
+    próxima requisição recebida.
+
