@@ -591,7 +591,13 @@ class SincronizadorCalendario:
         """Retorna `(nome, google_calendar_id, conectada_por_oauth)` lendo do banco ou YAML."""
         reg = self.repo.obter_profissional(profissional_id)
         if reg is not None:
-            return reg.nome, reg.google_calendar_id, bool(reg.refresh_token_enc)
+            cal_id = reg.google_calendar_id
+            if not cal_id:
+                try:
+                    cal_id = self.config.obter_profissional(profissional_id).google_calendar_id
+                except KeyError:
+                    cal_id = None
+            return reg.nome, cal_id, bool(reg.refresh_token_enc)
         prof = self.config.obter_profissional(profissional_id)
         return prof.nome, prof.google_calendar_id, False
 
@@ -601,6 +607,8 @@ class SincronizadorCalendario:
         *,
         codigo_substituido: str | None = None,
     ) -> EventoAgenda | None:
+        from salao_bot.ui_tema import mascarar_telefone
+
         prof_nome, cal_bruto, tem_oauth = self._obter_prof_dados(ag.profissional_id)
         calendar_id = (cal_bruto or "").strip()
         if not calendar_id:
@@ -615,7 +623,7 @@ class SincronizadorCalendario:
             f"Código: {ag.codigo}\n"
             f"Serviço: {srv.nome} ({ag.duracao_minutos} min)\n"
             f"Profissional: {prof_nome}\n"
-            f"Cliente: {ag.telefone}"
+            f"Cliente: {mascarar_telefone(ag.telefone)}"
         )
         return EventoAgenda(
             agendamento_codigo=ag.codigo,
