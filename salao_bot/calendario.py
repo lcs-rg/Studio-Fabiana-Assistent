@@ -612,7 +612,10 @@ class SincronizadorCalendario:
         prof_nome, cal_bruto, tem_oauth = self._obter_prof_dados(ag.profissional_id)
         calendar_id = (cal_bruto or "").strip()
         if not calendar_id:
-            return None
+            if isinstance(self.espelho, EspelhoWebhookAppsScript):
+                calendar_id = "primary"
+            else:
+                return None
         if isinstance(self.espelho, EspelhoGoogleCalendarPorProfissional) and not tem_oauth:
             return None
         srv = self.config.obter_servico(ag.servico_id)
@@ -801,21 +804,192 @@ class SincronizadorCalendario:
         return (enviados, falhas)
 
 
+_PLACEHOLDERS_WEBHOOK_CALENDARIO = {
+    "",
+    "trocar",
+    "changeme",
+    "seu_segredo_aqui",
+    "https://script.google.com/macros/s/SEU_ID/exec",
+}
+
+
+def _formatar_iso_com_fuso(dt: datetime, fuso_horario: str) -> str:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ZoneInfo(fuso_horario))
+    return dt.isoformat()
+
+
+class EspelhoWebhookAppsScript(EspelhoAgenda):
+    """Espelho imediato via webhook HTTP para Google Apps Script (Etapa 17).
+
+    Envia POST JSON para `CALENDAR_WEBHOOK_URL` com header `X-Webhook-Secret`
+    (e campo `secret` no corpo JSON para compatibilidade com Apps Script, que
+    não expõe headers customizados em `doPost(e)`).
+    Nunca vaza o segredo em mensagens de erro ou logs.
+    """
+
+    def __init__(
+        self,
+        webhook_url: str,
+        webhook_secret: str,
+        *,
+        timeout: float = 8.0,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        url = webhook_url.strip()
+        secret = webhook_secret.strip()
+        if not url.lower().startswith(("http://", "https://")):
+            raise ValueError("CALENDAR_WEBHOOK_URL deve começar com http:// ou https://.")
+        if not secret:
+            raise ValueError("CALENDAR_WEBHOOK_SECRET não pode ser vazio.")
+        self._webhook_url = url
+        self._webhook_secret = secret
+        self._timeout = timeout
+        self._http_client = http_client
+
+    def _sanitizar(self, texto: str) -> str:
+        limpo = texto.replace(self._webhook_secret, "[REDACTED]")
+        if "?" in self._webhook_url:
+            base = self._webhook_url.split("?", 1)[0]
+            limpo = limpo.replace(self._webhook_url, f"{base}?[REDACTED]")
+        return limpo
+
+    def _enviar(self, payload: dict[str, Any]) -> dict[str, Any]:
+        headers = {
+            "Content-Type": "application/json",
+            "X-Webhook-Secret": self._webhook_secret,
+        }
+        corpo = {**payload, "secret": self._webhook_secret}
+        try:
+            if self._http_client is not None:
+                resp = self._http_client.post(
+                    self._webhook_url,
+                    json=corpo,
+                    headers=headers,
+                    timeout=self._timeout,
+                )
+            else:
+                with httpx.Client(timeout=self._timeout, follow_redirects=True) as client:
+                    resp = client.post(
+                        self._webhook_url,
+                        json=corpo,
+                        headers=headers,
+                    )
+        except httpx.HTTPError as exc:
+            raise GoogleCalendarError(
+                f"Falha de rede ao chamar webhook Apps Script: {self._sanitizar(str(exc))}"
+            ) from None
+
+        if resp.status_code >= 400:
+            detalhe = self._sanitizar(resp.text[:200])
+            raise GoogleCalendarError(
+                f"Webhook Apps Script retornou HTTP {resp.status_code}: {detalhe}",
+                http_status=resp.status_code,
+            )
+
+        try:
+            dados = resp.json()
+        except ValueError:
+            return {"ok": True}
+
+        if isinstance(dados, dict) and dados.get("ok") is False:
+            erro = self._sanitizar(str(dados.get("erro") or dados.get("error") or "erro desconhecido"))
+            raise GoogleCalendarError(f"Webhook Apps Script recusou operação: {erro}")
+
+        return dados if isinstance(dados, dict) else {"ok": True}
+
+    def criar_evento(self, evento: EventoAgenda) -> str:
+        resp = self._enviar(
+            {
+                "acao": "criar",
+                "codigo": evento.agendamento_codigo,
+                "titulo": evento.titulo,
+                "descricao": evento.descricao,
+                "inicio_iso": _formatar_iso_com_fuso(evento.inicio, evento.fuso_horario),
+                "fim_iso": _formatar_iso_com_fuso(evento.fim, evento.fuso_horario),
+                "fuso_horario": evento.fuso_horario,
+                "calendar_id": evento.calendar_id,
+            }
+        )
+        return str(resp.get("event_id") or evento.agendamento_codigo)
+
+    def atualizar_evento(self, calendar_id: str, event_id: str, evento: EventoAgenda) -> str:
+        codigo_alvo = evento.codigo_substituido or evento.agendamento_codigo
+        resp = self._enviar(
+            {
+                "acao": "atualizar",
+                "codigo": codigo_alvo,
+                "novo_codigo": evento.agendamento_codigo,
+                "titulo": evento.titulo,
+                "descricao": evento.descricao,
+                "inicio_iso": _formatar_iso_com_fuso(evento.inicio, evento.fuso_horario),
+                "fim_iso": _formatar_iso_com_fuso(evento.fim, evento.fuso_horario),
+                "fuso_horario": evento.fuso_horario,
+                "calendar_id": calendar_id,
+            }
+        )
+        return str(resp.get("event_id") or evento.agendamento_codigo)
+
+    def remover_evento(self, calendar_id: str, event_id: str) -> None:
+        self._enviar(
+            {
+                "acao": "remover",
+                "codigo": event_id,
+                "titulo": "",
+                "descricao": "",
+                "inicio_iso": "",
+                "fim_iso": "",
+                "fuso_horario": "America/Fortaleza",
+                "calendar_id": calendar_id,
+            }
+        )
+
+
+def obter_config_webhook_calendario_env(
+    env: dict[str, str] | None = None,
+) -> tuple[str, str] | None:
+    """Lê `(CALENDAR_WEBHOOK_URL, CALENDAR_WEBHOOK_SECRET)` do ambiente se ambos válidos."""
+    fonte = os.environ if env is None else env
+    url = (fonte.get("CALENDAR_WEBHOOK_URL") or "").strip()
+    secret = (fonte.get("CALENDAR_WEBHOOK_SECRET") or "").strip()
+    if (
+        not url
+        or not secret
+        or url.lower() in _PLACEHOLDERS_WEBHOOK_CALENDARIO
+        or secret.lower() in _PLACEHOLDERS_WEBHOOK_CALENDARIO
+    ):
+        return None
+    return url, secret
+
+
 def criar_sincronizador_calendario_env(
     config: ConfigSalao,
     repositorio: RepositorioSQLite,
     *,
     env: dict[str, str] | None = None,
+    http_client_webhook: httpx.Client | None = None,
 ) -> SincronizadorCalendario:
     """Cria `SincronizadorCalendario` a partir do ambiente.
 
     Prioridade:
-    1. OAuth por funcionária (Etapa 11): quando `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`
+    1. Webhook Apps Script (Etapa 17): quando `CALENDAR_WEBHOOK_URL` e
+       `CALENDAR_WEBHOOK_SECRET` estão configurados.
+    2. OAuth por funcionária (Etapa 11): quando `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`
        e `TOKEN_ENCRYPTION_KEY` estão configurados.
-    2. Service Account (Etapa 7): quando `GOOGLE_SERVICE_ACCOUNT_JSON` ou
+    3. Service Account (Etapa 7/16): quando `GOOGLE_SERVICE_ACCOUNT_JSON` ou
        `GOOGLE_APPLICATION_CREDENTIALS` está configurado.
-    3. Espelho desligado (`espelho=None`), mantendo o bot funcionando normalmente.
+    4. Espelho desligado (`espelho=None`), mantendo o bot funcionando normalmente.
     """
+    cfg_webhook = obter_config_webhook_calendario_env(env)
+    if cfg_webhook is not None:
+        url_wh, secret_wh = cfg_webhook
+        espelho_wh = EspelhoWebhookAppsScript(
+            url_wh,
+            secret_wh,
+            http_client=http_client_webhook,
+        )
+        return SincronizadorCalendario(config, repositorio, espelho=espelho_wh)
+
     from salao_bot.google_oauth import (
         ClienteGoogleOAuthHTTP,
         obter_config_google_oauth_env,

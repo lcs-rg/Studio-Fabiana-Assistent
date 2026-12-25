@@ -35,6 +35,7 @@ from salao_bot.calendario import (
     CredencialServiceAccount,
     EspelhoAgenda,
     EspelhoGoogleCalendar,
+    EspelhoWebhookAppsScript,
     EventoAgenda,
     GoogleCalendarError,
     SincronizadorCalendario,
