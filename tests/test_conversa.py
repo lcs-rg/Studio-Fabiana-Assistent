@@ -50,7 +50,7 @@ class FluxoConversaTests(unittest.TestCase):
         r1 = self.motor.processar_mensagem("5511900000001", "menu", agora=AGORA_REF)
         self.assertEqual(r1.estado, "escolhendo_servico")
         self.assertEqual(len(r1.opcoes), 10)
-        self.assertNotIn("R$", r1.texto)  # preco: null -> bot não fala de preço
+        self.assertIn("R$ 100", r1.texto)  # Etapa 19: tabela oficial de valores no menu
 
         r2 = self.motor.processar_mensagem("5511900000001", "1", agora=AGORA_REF)
         self.assertEqual(r2.estado, "escolhendo_profissional")

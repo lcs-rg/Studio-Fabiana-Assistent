@@ -27,71 +27,80 @@ expediente:
   sab: { inicio: "09:00", fim: "18:00" }
   dom: null
 
-# [INSTAGRAM] + [GENÉRICO] Catálogo provisório (9 serviços + opção atendente = 10, limite da lista WhatsApp)
-# preco: null = bot nunca informa nem inventa preço até validação real com a dona
+# Catálogo do menu (9 serviços + opção atendente = 10, limite da lista WhatsApp)
+# Valores oficiais do Studio Fabiana Rocha (atualizados em 01/10/2026); durações [GENÉRICO] editáveis
 servicos:
   - id: corte_feminino
     nome: "Corte feminino"
     duracao_minutos: 60
-    preco: null
+    preco: 100
     requer_avaliacao: false
     observacao: "[GENÉRICO] Varia com estilo/comprimento (duração editável)"
 
   - id: escova
     nome: "Escova"
     duracao_minutos: 45
-    preco: null
+    preco: 28
+    preco_max: 72
+    preco_obs: "por tamanho"
     requer_avaliacao: false
-    observacao: "[GENÉRICO] Duração editável"
+    observacao: "[GENÉRICO] Duração editável; valores PP 28 a XGG 72"
 
   - id: coloracao
     nome: "Coloração"
     duracao_minutos: 120
-    preco: null
+    preco: 105
+    preco_max: 125
     requer_avaliacao: false
     observacao: "[GENÉRICO] Serviço químico (duração e flag requer_avaliacao editáveis)"
 
   - id: iluminado_mechas
     nome: "Iluminado / mechas"
     duracao_minutos: 240
-    preco: null
+    preco: 612
+    preco_max: 862
+    preco_obs: "pacote completo"
     requer_avaliacao: false
     observacao: "[INSTAGRAM] Serviço provisório do perfil @studiofabianarocha; duração [GENÉRICO] editável"
 
   - id: alisamento_sealing
     nome: "Alisamento / sealing"
     duracao_minutos: 180
-    preco: null
+    preco: 350
+    preco_max: 500
     requer_avaliacao: false
     observacao: "[INSTAGRAM] Serviço provisório do perfil @studiofabianarocha; duração [GENÉRICO] editável"
 
   - id: terapia_capilar
     nome: "Terapia capilar"
     duracao_minutos: 90
-    preco: null
+    preco: 400
+    preco_max: 600
+    preco_obs: "avaliação R$ 100"
     requer_avaliacao: false
     observacao: "[INSTAGRAM] Serviço provisório do perfil @studiofabianarocha; duração [GENÉRICO] editável"
 
   - id: manicure
     nome: "Manicure"
     duracao_minutos: 45
-    preco: null
+    preco: 32
     requer_avaliacao: false
     observacao: "[GENÉRICO] Duração editável"
 
   - id: pedicure
     nome: "Pedicure"
     duracao_minutos: 45
-    preco: null
+    preco: 32
     requer_avaliacao: false
     observacao: "[GENÉRICO] Duração editável"
 
   - id: design_sobrancelha
     nome: "Design de sobrancelha"
     duracao_minutos: 30
-    preco: null
+    preco: 26
+    preco_max: 28
     requer_avaliacao: false
-    observacao: "[GENÉRICO] Duração editável"
+    observacao: "[GENÉRICO] Duração editável; cera R$ 26 ou linha R$ 28"
 
 # [GENÉRICO] Profissionais de exemplo do MVP (3 placeholders rotulados)
 # [CONFIRMADO] Folga: 2 dias/semana por profissional (domingo + 1 dia da semana); sábado ativo

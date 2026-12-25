@@ -148,9 +148,9 @@ class Etapa14PainelProximosECatalogoTests(unittest.TestCase):
             [(s.id, s.nome, s.duracao_minutos) for s in self.config.servicos],
             esperados,
         )
-        # Nunca inventar preço; requer_avaliacao false nesta fase provisória
+        # Valores oficiais preenchidos na Etapa 19; requer_avaliacao false nesta fase
         for srv in self.config.servicos:
-            self.assertIsNone(srv.preco)
+            self.assertIsNotNone(srv.preco)
             self.assertFalse(srv.requer_avaliacao)
             profs = self.config.profissionais_do_servico(srv.id)
             self.assertGreaterEqual(

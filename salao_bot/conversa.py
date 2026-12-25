@@ -132,6 +132,7 @@ class OpcaoResposta(BaseModel):
     numero: int
     id: str
     label: str
+    descricao: str | None = None
 
 
 class RespostaBot(BaseModel):
@@ -178,8 +179,9 @@ def _formatar_data_hora(dt: datetime) -> str:
 
 def _formatar_servico(servico: ServicoConfig) -> str:
     texto = f"{servico.nome} ({servico.duracao_minutos} min)"
-    if servico.preco is not None:
-        texto += f" — a partir de R$ {servico.preco:.2f}".replace(".", ",")
+    preco_fmt = servico.formatar_preco()
+    if preco_fmt:
+        texto += f" — {preco_fmt}"
     return texto
 
 
@@ -713,6 +715,13 @@ class MotorConversa:
             return "\n".join(linhas)
 
         # tipo == "preco"
+        com_preco = [s for s in self.config.servicos if s.formatar_preco()]
+        if com_preco:
+            linhas = [f"Valores oficiais do menu no {self.config.salao.nome}:"]
+            for srv in com_preco:
+                linhas.append(f"- {srv.nome}: {srv.formatar_preco()}")
+            linhas.append("Promoções valem de segunda a quinta-feira.")
+            return "\n".join(linhas)
         return (
             "Os valores ainda não ficam disponíveis por aqui. "
             "Se quiser confirmar com a equipe, digite 'atendente' para falar com uma pessoa."
@@ -721,10 +730,23 @@ class MotorConversa:
     # --- Prompts reutilizáveis ---
 
     def _opcoes_servicos(self) -> list[OpcaoResposta]:
-        return [
-            OpcaoResposta(numero=idx, id=srv.id, label=_formatar_servico(srv))
-            for idx, srv in enumerate(self.config.servicos, start=1)
-        ]
+        opcoes: list[OpcaoResposta] = []
+        for idx, srv in enumerate(self.config.servicos, start=1):
+            preco_fmt = srv.formatar_preco()
+            desc = (
+                f"{srv.duracao_minutos} min — {preco_fmt}"
+                if preco_fmt
+                else f"{srv.duracao_minutos} min"
+            )
+            opcoes.append(
+                OpcaoResposta(
+                    numero=idx,
+                    id=srv.id,
+                    label=_formatar_servico(srv),
+                    descricao=desc,
+                )
+            )
+        return opcoes
 
     def _prompt_servicos(self) -> tuple[str, list[OpcaoResposta]]:
         opcoes = self._opcoes_servicos()
@@ -1681,10 +1703,13 @@ class MotorConversa:
             sessao.dados["nome_cliente"] = nome_guardado
         if rag_guardado is not None:
             sessao.dados["duvida_rag_respondida"] = rag_guardado
+        preco_fmt = servico.formatar_preco()
+        linha_valor = f"- Valor: {preco_fmt}\n" if preco_fmt else ""
         texto = (
             f"{titulo}\n"
             f"- Código: {agendamento.codigo}\n"
             f"- Serviço: {_formatar_servico(servico)}\n"
+            f"{linha_valor}"
             f"- Profissional: {prof.nome}\n"
             f"- Data e horário: {_formatar_data_hora(agendamento.inicio)}\n\n"
             f"A recepção do {self.config.salao.nome} já foi avisada. "

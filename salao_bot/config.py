@@ -63,6 +63,12 @@ class RegrasConfig(BaseModel):
     inatividade_encerramento_minutos: int = Field(default=30, ge=1, le=1440)
 
 
+def _formatar_reais(valor: float) -> str:
+    if float(valor).is_integer():
+        return f"R$ {int(valor)}"
+    return f"R$ {valor:.2f}".replace(".", ",")
+
+
 class ServicoConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -70,8 +76,33 @@ class ServicoConfig(BaseModel):
     nome: str = Field(min_length=1)
     duracao_minutos: int = Field(gt=0, le=600)
     preco: float | None = Field(default=None, ge=0)
+    preco_max: float | None = Field(default=None, ge=0)
+    preco_obs: str | None = None
     requer_avaliacao: bool = False
     observacao: str | None = None
+
+    @model_validator(mode="after")
+    def validar_faixa_preco(self) -> ServicoConfig:
+        if self.preco_max is not None:
+            if self.preco is None:
+                raise ValueError(f"Serviço '{self.id}': preco_max exige preco definido.")
+            if self.preco_max < self.preco:
+                raise ValueError(
+                    f"Serviço '{self.id}': preco_max ({self.preco_max}) não pode ser menor que preco ({self.preco})."
+                )
+        return self
+
+    def formatar_preco(self) -> str | None:
+        """Retorna preço ou faixa formatada (ex.: 'R$ 28 a R$ 72 (por tamanho)') ou None."""
+        if self.preco is None:
+            return None
+        if self.preco_max is not None and self.preco_max > self.preco:
+            base = f"{_formatar_reais(self.preco)} a {_formatar_reais(self.preco_max)}"
+        else:
+            base = _formatar_reais(self.preco)
+        if self.preco_obs:
+            return f"{base} ({self.preco_obs})"
+        return base
 
 
 class ProfissionalConfig(BaseModel):

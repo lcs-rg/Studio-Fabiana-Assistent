@@ -155,18 +155,18 @@ class Etapa18SaudacaoERAGTests(unittest.TestCase):
         self.assertFalse(duvidas[0].respondida)
         self.assertEqual(duvidas[0].fontes, [])
 
-    def test_pergunta_de_preco_nao_inventa_valor_e_orienta_atendente(self) -> None:
+    def test_pergunta_de_preco_fora_da_tabela_nao_inventa_valor_e_orienta_atendente(self) -> None:
         tel = "5585988881806"
         self.motor.processar_mensagem(tel, "oi", agora=AGORA_REF)
         r = self.motor.processar_mensagem(
             tel,
-            "Quanto custa o corte feminino e as mechas?",
+            "Quanto custa uma tatuagem ou piercing?",
             agora=AGORA_REF,
         )
         self.assertEqual(r.estado, "aguardando_intencao")
         self.assertNotIn("R$", r.texto)
         self.assertIn("atendente", r.texto.lower())
-        self.assertIn("equipe", r.texto.lower())
+        self.assertIn("menu", r.texto.lower())
 
     def test_texto_incompreensivel_repete_orientacao_uma_vez_e_depois_mostra_menu(self) -> None:
         tel = "5585988881807"

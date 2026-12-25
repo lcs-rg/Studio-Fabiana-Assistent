@@ -112,25 +112,23 @@ _STOPWORDS_PT = {
     "vai",
     "voce",
     "voces",
+    "custa",
+    "custam",
+    "ta",
+    "sai",
+    "fica",
+    "ficam",
 }
 
+_TERMOS_PRECO_GENERICOS = {"preco", "precos", "valor", "valores", "tabela"}
+
 _SINONIMOS_CONSULTA: dict[str, tuple[str, ...]] = {
-    "custa": ("preco", "valor"),
-    "custam": ("preco", "valor"),
-    "preco": ("valor", "orcamento"),
-    "precos": ("valor", "orcamento"),
-    "valor": ("preco", "orcamento"),
-    "valores": ("preco", "orcamento"),
-    "caro": ("preco", "valor"),
-    "barato": ("preco", "valor"),
     "pix": ("pagamento", "formas"),
     "cartao": ("pagamento", "credito", "debito"),
     "dinheiro": ("pagamento",),
     "parcela": ("pagamento", "parcelamento"),
     "parcelam": ("pagamento", "parcelamento"),
     "onde": ("endereco", "localizacao"),
-    "fica": ("endereco", "localizacao"),
-    "ficam": ("endereco", "localizacao"),
     "local": ("endereco", "localizacao"),
     "abre": ("horario", "funcionamento", "expediente"),
     "abrem": ("horario", "funcionamento", "expediente"),
@@ -144,13 +142,25 @@ _SINONIMOS_CONSULTA: dict[str, tuple[str, ...]] = {
     "trocar": ("remarcacao", "remarcar"),
     "unha": ("manicure", "pedicure", "unhas"),
     "unhas": ("manicure", "pedicure"),
+    "pe": ("pedicure", "unhas"),
+    "mao": ("manicure", "unhas"),
     "cabelo": ("corte", "escova", "coloracao", "mechas", "alisamento", "terapia"),
-    "progressiva": ("alisamento", "sealing"),
+    "progressiva": ("alisamento", "realinhamento", "botox"),
+    "sealing": ("alisamento", "realinhamento"),
     "luzes": ("iluminado", "mechas"),
-    "hidratacao": ("terapia", "capilar"),
+    "moreno": ("morelo", "iluminado", "mechas"),
+    "morena": ("morelo", "iluminado", "mechas"),
+    "loiro": ("iluminado", "mechas", "blond"),
+    "hidratacao": ("tratamentos", "terapia", "capilar"),
     "sobrancelhas": ("sobrancelha", "design"),
     "tinta": ("coloracao",),
     "pintar": ("coloracao",),
+    "promo": ("promocoes", "segunda", "quinta"),
+    "promocao": ("promocoes", "segunda", "quinta"),
+    "promocoes": ("promocao", "segunda", "quinta"),
+    "combo": ("promocoes", "segunda", "quinta"),
+    "combos": ("promocoes", "segunda", "quinta"),
+    "make": ("maquiagem",),
 }
 
 _PADROES_DISPONIBILIDADE_ESPECIFICA = (
@@ -193,10 +203,15 @@ def _radical(token: str) -> str:
 def _tokenizar(texto: str, *, expandir_sinonimos: bool = False) -> list[str]:
     norm = _normalizar(texto)
     brutos = re.findall(r"[a-z0-9]{2,}", norm)
+    filtrados = [t for t in brutos if t not in _STOPWORDS_PT]
+    # Se houver termos específicos além de "preco"/"valor"/"tabela", remove os termos
+    # genéricos de preço da consulta para evitar falsos positivos com serviços fora da tabela.
+    if expandir_sinonimos:
+        especificos = [t for t in filtrados if t not in _TERMOS_PRECO_GENERICOS]
+        if especificos:
+            filtrados = especificos
     tokens: list[str] = []
-    for tok in brutos:
-        if tok in _STOPWORDS_PT:
-            continue
+    for tok in filtrados:
         tokens.append(_radical(tok))
         if expandir_sinonimos and tok in _SINONIMOS_CONSULTA:
             for sin in _SINONIMOS_CONSULTA[tok]:
@@ -334,6 +349,11 @@ class IndiceRAGLocal:
         b = 0.75
         resultados: list[tuple[TrechoConhecimento, float]] = []
 
+        norm_pergunta = _normalizar(pergunta)
+        intencao_preco = any(
+            w in norm_pergunta
+            for w in ("quanto", "preco", "valor", "custa", "promocao", "promocoes", "combo")
+        )
         for idx, trecho in enumerate(self.trechos):
             cont = self._contagens[idx]
             dl = self._tam_docs[idx]
@@ -347,6 +367,8 @@ class IndiceRAGLocal:
                 den = tf + k1 * (1.0 - b + b * (dl / self._media_tam))
                 score += idf * (num / den)
             if score > 0.0:
+                if intencao_preco and trecho.arquivo == "valores.md":
+                    score *= 1.15
                 resultados.append((trecho, score))
 
         resultados.sort(key=lambda par: par[1], reverse=True)
@@ -412,7 +434,11 @@ class IndiceRAGLocal:
             partes = [t.conteudo_limpo for t in selecionados]
             corpo = "\n\n".join(partes)
 
-        texto = f"{corpo}\n\n{rodape}"
+        nota_promo = ""
+        if "valores.md" in fontes and "segunda a quinta" not in _normalizar(corpo):
+            nota_promo = "\n\nLembrete: nossas promoções valem de segunda a quinta-feira."
+
+        texto = f"{corpo}{nota_promo}\n\n{rodape}"
         return RespostaRAG(
             respondida=True,
             texto=texto,

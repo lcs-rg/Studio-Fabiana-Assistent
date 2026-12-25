@@ -413,11 +413,14 @@ def montar_payload_whatsapp(destinatario: str, resposta: RespostaBot) -> dict[st
     # 4+ opções -> lista interativa (Meta aceita até 10 rows por lista)
     rows: list[dict[str, str]] = []
     for op in opcoes[:10]:
+        titulo_bruto = op.label.split(" (", 1)[0].strip() if op.descricao else op.label
         row: dict[str, str] = {
             "id": _id_interativo_opcao(op),
-            "title": _truncar(op.label, 24),
+            "title": _truncar(titulo_bruto, 24),
         }
-        if len(op.label) > 24:
+        if op.descricao:
+            row["description"] = _truncar(op.descricao, 72)
+        elif len(op.label) > 24:
             row["description"] = _truncar(op.label, 72)
         rows.append(row)
 
